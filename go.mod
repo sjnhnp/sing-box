@@ -2,6 +2,8 @@ module github.com/sagernet/sing-box
 
 go 1.26.11
 
+replace github.com/sagernet/sing-tun => ./third_party/sing-tun
+
 require (
 	filippo.io/age v1.3.1
 	github.com/anthropics/anthropic-sdk-go v1.26.0

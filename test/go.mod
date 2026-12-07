@@ -6,6 +6,8 @@ require github.com/sagernet/sing-box v0.0.0
 
 replace github.com/sagernet/sing-box => ../
 
+replace github.com/sagernet/sing-tun => ../third_party/sing-tun
+
 require (
 	github.com/coder/websocket v1.8.15
 	github.com/docker/docker v27.3.1+incompatible

@@ -171,3 +171,4 @@ git push origin testing
 4. `include/registry.go` 是否被上游覆盖重新引入了 `snell`, `bridge`, `openconnect`, `openvpn`, `wireguard`, `tailscale`, `masque` 等。
 5. 检查 `protocol/tun/inbound.go` 等文件是否出现 3-way merge 导致的重复方法声明（如 `isDNSHijackDestination`）。
 6. `.github/workflows/build-slim.yml` 是否保留 Windows SFW 桌面客户端构建流程（Node 22, pnpm 10, Rust toolchain, 动态自签名证书与 `build_boxdd` 的 `DEFAULT_BUILD_TAGS_WINDOWS` 瘦身标签同步）。
+7. 若保留 `third_party/sing-tun`（Android 17 `map_netd_ingress_discard_map` 4 字节 value 兼容补丁），确认 `go.mod` / `test/go.mod` 中的 `replace github.com/sagernet/sing-tun` 与 `.github/workflows/build-slim.yml` 的 `third_party` 同步目录未被上游覆盖；若上游 `sing-tun` 已原生支持，可再移除该 `third_party/sing-tun` 与 `replace`。

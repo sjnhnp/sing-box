@@ -419,7 +419,7 @@ jobs:
               export PROTO_SSH=false
               export PROTO_TOR=false
               echo "Syncing necessary Go packages from custom..."
-              for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema; do
+              for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema third_party; do
                 if [ -d "custom/$dir" ]; then
                   rm -rf "sing-box/$dir"
                   mkdir -p "sing-box/$dir"
@@ -440,7 +440,7 @@ jobs:
               echo "Using upstream registry files (full mode)..."
               if [ "${{ matrix.type }}" = "android" ]; then
                 echo "Android target: Syncing necessary Go packages from custom for custom APIs..."
-                for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema; do
+                for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema third_party; do
                   if [ -d "custom/$dir" ]; then
                     rm -rf "sing-box/$dir"
                     mkdir -p "sing-box/$dir"
@@ -455,7 +455,7 @@ jobs:
             custom)
               echo "Generating custom registry files..."
               echo "Syncing necessary Go packages from custom..."
-              for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema; do
+              for dir in include experimental route option adapter constant common protocol service transport dns log daemon schema third_party; do
                 if [ -d "custom/$dir" ]; then
                   rm -rf "sing-box/$dir"
                   mkdir -p "sing-box/$dir"
