@@ -77,13 +77,21 @@ func New(options Options) (Tun, error) {
 			return nativeTun, nil
 		})
 	}
+	vnetHdrEnabled, err := checkVNETHDREnabled(options.FileDescriptor)
+	if err != nil {
+		return nil, E.Cause(err, "check IFF_VNET_HDR enabled")
+	}
+	err = unix.SetNonblock(options.FileDescriptor, true)
+	if err != nil {
+		return nil, E.Cause(err, "set nonblock")
+	}
 	nativeTun := &NativeTun{
 		tunFd:   options.FileDescriptor,
 		tunFile: os.NewFile(uintptr(options.FileDescriptor), "tun"),
 		options: options,
 	}
-	if options.GSO {
-		err := nativeTun.enableGSO()
+	if vnetHdrEnabled {
+		err = nativeTun.enableGSO()
 		if err != nil {
 			if options.Logger != nil {
 				options.Logger.Warn(err)
@@ -201,10 +209,18 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	if t.options.GSO {
-		err = t.enableGSO()
-		if err != nil {
+		vnetHdrEnabled, vnetErr := checkVNETHDREnabled(t.tunFd)
+		if vnetErr != nil {
 			if t.options.Logger != nil {
-				t.options.Logger.Warn(err)
+				t.options.Logger.Warn(E.Cause(vnetErr, "enable offload: check IFF_VNET_HDR enabled"))
+			}
+		} else if !vnetHdrEnabled {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn("enable offload: IFF_VNET_HDR not enabled")
+			}
+		} else if vnetErr = t.enableGSO(); vnetErr != nil {
+			if t.options.Logger != nil {
+				t.options.Logger.Warn(vnetErr)
 			}
 		}
 	}
@@ -234,13 +250,11 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 }
 
 func (t *NativeTun) enableGSO() error {
-	vnetHdrEnabled, err := checkVNETHDREnabled(t.tunFd, t.options.Name)
+	readRawConn, err := t.tunFile.SyscallConn()
 	if err != nil {
-		return E.Cause(err, "enable offload: check IFF_VNET_HDR enabled")
+		return E.Cause(err, "enable offload: get raw conn")
 	}
-	if !vnetHdrEnabled {
-		return E.Cause(err, "enable offload: IFF_VNET_HDR not enabled")
-	}
+	t.readRawConn = readRawConn
 	t.vnetHdr = true
 	t.tcpGROTable = newTCPGROTable()
 	t.udpGROTable = newUDPGROTable()
@@ -255,10 +269,6 @@ func (t *NativeTun) enableGSO() error {
 		}
 	} else if setUDPOffload(t.tunFd) != nil {
 		t.gro.disableUDPGRO()
-	}
-	t.readRawConn, err = t.tunFile.SyscallConn()
-	if err != nil {
-		return E.Cause(err, "enable offload: get raw conn")
 	}
 	return nil
 }
@@ -424,7 +434,7 @@ func (t *NativeTun) Close() error {
 	if t.interfaceCallback != nil {
 		t.options.InterfaceMonitor.UnregisterCallback(t.interfaceCallback)
 	}
-	if t.options.EXP_ExternalConfiguration {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
 		return common.Close(common.PtrOrNil(t.tunFile))
 	}
 	if t.options.DNSModeOrDefault() != DNSModeDisabled && t.options.NetNs == "" {
@@ -636,7 +646,7 @@ func (t *NativeTun) detachRuntimePoller() error {
 }
 
 func (t *NativeTun) vnetHeaderEnabled() (bool, error) {
-	return checkVNETHDREnabled(t.tunFd, t.options.Name)
+	return checkVNETHDREnabled(t.tunFd)
 }
 
 func prefixToIPNet(prefix netip.Prefix) *net.IPNet {
