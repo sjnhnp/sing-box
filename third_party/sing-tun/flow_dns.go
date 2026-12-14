@@ -18,7 +18,14 @@ func (d *ForwardDispatcher) hijackDNSPacket(packet *forwardPacket) {
 		identification: &d.identification,
 		source:         packet.source,
 	}
-	d.handler.NewDNSPacket(header.UDP(packet.transport).Payload(), M.SocksaddrFromNetIP(packet.source), M.SocksaddrFromNetIP(packet.destination), writer)
+	payload := header.UDP(packet.transport).Payload()
+	source := M.SocksaddrFromNetIP(packet.source)
+	destination := M.SocksaddrFromNetIP(packet.destination)
+	if handler, loaded := d.handler.(UserHandler); loaded {
+		handler.NewDNSPacketWithUser(packet.user, payload, source, destination, writer)
+	} else {
+		d.handler.NewDNSPacket(payload, source, destination, writer)
+	}
 }
 
 type dnsResponseWriter struct {

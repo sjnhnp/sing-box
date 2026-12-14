@@ -15,6 +15,7 @@ const (
 )
 
 type fragmentKey struct {
+	user        string
 	source      netip.Addr
 	destination netip.Addr
 	protocol    uint8

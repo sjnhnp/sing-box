@@ -197,7 +197,7 @@ func (e *goEngine) inputICMPError(parsed *forwardPacket) {
 	}
 	mtu, tooBig := goICMPPacketTooBig(parsed)
 	if tooBig {
-		e.inputPacketTooBig(&embedded, mtu)
+		e.inputPacketTooBig(&embedded, mtu, parsed.user)
 		return
 	}
 	err := goICMPError(parsed)
@@ -295,11 +295,13 @@ func goICMPPacketTooBig(parsed *forwardPacket) (int, bool) {
 	}
 }
 
-func (e *goEngine) inputPacketTooBig(embedded *embeddedPacket, mtu int) {
+func (e *goEngine) inputPacketTooBig(embedded *embeddedPacket, mtu int, user string) {
 	if embedded.protocol != uint8(header.TCPProtocolNumber) || mtu == 0 {
 		return
 	}
-	conn := e.flows[embedded.flowKey().reversed()]
+	key := embedded.flowKey().reversed()
+	key.user = user
+	conn := e.lookupTCP(key)
 	if conn == nil || conn.dead || conn.state < goTCPEstablished || len(embedded.payload) < header.TCPAckNumOffset {
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -95,12 +96,22 @@ func NewGo(options StackOptions) (*Go, error) {
 	}
 	memoryTun, isMemoryTun := options.Tun.(*MemoryTun)
 	if isMemoryTun {
+		if _, loaded := stack.handler.(UserHandler); loaded {
+			stack.ctx = auth.ContextWithUser(stack.ctx, "")
+		}
 		stack.validateChecksum = true
 		stack.queueFactory = func(current *Go) ([]goPlatformIO, error) {
 			return []goPlatformIO{&goMemoryIO{stack: current, tun: memoryTun, handed: make([]*buf.Buffer, 0, current.profile.readBatch), blocked: make(map[*OutboundQueue]*goBlockedWriters)}}, nil
 		}
 	}
 	return stack, nil
+}
+
+func (s *Go) connectionContext(user string) context.Context {
+	if user == "" {
+		return s.ctx
+	}
+	return auth.ContextWithUser(s.ctx, user)
 }
 
 func (s *Go) Start() error {

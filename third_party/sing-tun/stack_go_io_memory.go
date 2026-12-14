@@ -75,8 +75,8 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	o.tun.inboundAccess.Lock()
 	popped := 0
 	for popped < len(frames) && !o.tun.inbound.empty() {
-		buffer, _, _ := o.tun.inbound.pop()
-		frames[popped] = goFrame{buffer: buffer}
+		entry := o.tun.inbound.pop()
+		frames[popped] = goFrame{buffer: entry.packet, meta: ForwardFrameMeta{user: entry.user}}
 		popped++
 	}
 	drained := o.tun.inbound.empty()
@@ -88,6 +88,7 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	for index := range popped {
 		buffer := frames[index].buffer
 		meta, accepted := o.receiveLink(buffer)
+		meta.user = frames[index].meta.user
 		if !accepted {
 			buffer.Release()
 			continue

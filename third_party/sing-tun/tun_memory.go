@@ -40,6 +40,15 @@ type MemoryTunOptions struct {
 	Inet6Prefix            []netip.Prefix
 }
 
+type goInboundPacket struct {
+	packet *buf.Buffer
+	user   string
+}
+
+func (p goInboundPacket) release() {
+	p.packet.Release()
+}
+
 type MemoryTun struct {
 	mtu              atomic.Int32
 	headroom         int
@@ -58,7 +67,7 @@ type MemoryTun struct {
 	attached         atomic.Bool
 	closed           atomic.Bool
 	inboundAccess    sync.Mutex
-	inbound          goPacketRing
+	inbound          goPacketRing[goInboundPacket]
 	inboundWritable  *sync.Cond
 	inboundHeadroom  atomic.Int32
 	inboundRearSpace atomic.Int32
@@ -81,7 +90,7 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		ethernet:     options.Ethernet,
 		virtioHeader: options.VirtioNetHeader,
 		inet6Prefix:  options.Inet6Prefix,
-		inbound:      newGoPacketRing(4 * batchSize),
+		inbound:      newGoPacketRing[goInboundPacket](4 * batchSize),
 	}
 	if options.VirtioNetHeader {
 		memoryTun.linkHeaderLength += goVirtioHeaderLength
@@ -158,15 +167,23 @@ func (t *MemoryTun) Write(p []byte) (int, error) {
 }
 
 func (t *MemoryTun) WritePackets(packets [][]byte) (int, error) {
-	return t.writePackets(packets, false)
+	return t.writePackets(packets, "", false)
+}
+
+func (t *MemoryTun) WritePacketsWithUser(packets [][]byte, user string) (int, error) {
+	return t.writePackets(packets, user, false)
 }
 
 func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
-	_, err := t.writePackets(packets, true)
+	return t.WaitWritePacketsWithUser(packets, "")
+}
+
+func (t *MemoryTun) WaitWritePacketsWithUser(packets [][]byte, user string) error {
+	_, err := t.writePackets(packets, user, true)
 	return err
 }
 
-func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+func (t *MemoryTun) writePackets(packets [][]byte, user string, wait bool) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -213,7 +230,7 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
 		buffer.Resize(headroom, 0)
 		buffer.Write(packet)
-		t.inbound.push(buffer, nil, 0)
+		t.inbound.push(goInboundPacket{packet: buffer, user: user})
 		accepted++
 	}
 	t.inboundAccess.Unlock()

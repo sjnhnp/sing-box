@@ -54,6 +54,7 @@ type natSelector struct {
 }
 
 type natMappingKey struct {
+	user        string
 	dispatcher  *ForwardDispatcher
 	portAddress netip.Addr
 	client      netip.AddrPort
@@ -204,7 +205,7 @@ func allocateSelector(ranges []SelectorRange, counter *uint32, claim func(candid
 	return false
 }
 
-func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAddress netip.Addr, client netip.AddrPort, server netip.AddrPort) (natReservation, bool) {
+func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAddress netip.Addr, client netip.AddrPort, server netip.AddrPort, user string) (natReservation, bool) {
 	reservation := natReservation{
 		selectorKey: natSelectorKey{protocol: protocol, portAddress: portAddress},
 	}
@@ -212,6 +213,7 @@ func (n *portNAT) reserve(dispatcher *ForwardDispatcher, protocol uint8, portAdd
 	var mappingKey natMappingKey
 	if isUDP {
 		mappingKey = natMappingKey{
+			user:        user,
 			dispatcher:  dispatcher,
 			portAddress: portAddress,
 			client:      client,

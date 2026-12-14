@@ -44,6 +44,7 @@ type ForwardWriteback interface {
 }
 
 type ForwardFrameMeta struct {
+	user           string
 	needsChecksum  bool
 	dataValid      bool
 	checksumStart  uint16
@@ -183,9 +184,10 @@ type heldPacket struct {
 }
 
 type flowJudgement struct {
-	key     flowKey
-	packets []heldPacket
-	verdict FlowVerdict
+	key       flowKey
+	packets   []heldPacket
+	verdict   FlowVerdict
+	exhausted bool
 }
 
 type ForwardStage struct {
@@ -429,7 +431,12 @@ func (s *ForwardStage) hold(judgement *flowJudgement, packet []byte, parsed *for
 
 func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 	key := judgement.key
-	verdict := s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
+	var verdict FlowVerdict
+	if handler, loaded := s.dispatcher.handler.(UserHandler); loaded {
+		verdict = handler.JudgeFlowWithUser(key.user, key.protocol, key.source, key.destination, firstPacket)
+	} else {
+		verdict = s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
+	}
 	if verdict.Action == ActionBypass && verdict.Port != nil {
 		verdict.Action = ActionFlow
 	}
@@ -458,8 +465,9 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 		for index := range judgement.packets {
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
+			parsed.user = held.meta.user
 			parsed.transport = parsed.transport[:held.transportLength]
-			handled := s.install(judgement.key, &parsed, held.packet, &held.meta, judgement.verdict, now)
+			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
 			if !handled {
 				unhandled = append(unhandled, *held)
 			}
@@ -534,8 +542,13 @@ func (s *ForwardStage) handleHit(entry *flowEntry, packet *forwardPacket, raw []
 	}
 }
 
-func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, verdict FlowVerdict, now int64) bool {
+func (s *ForwardStage) install(judgement *flowJudgement, packet *forwardPacket, raw []byte, meta *ForwardFrameMeta, now int64) bool {
+	if judgement.exhausted {
+		s.stageReject(packet, raw, meta)
+		return true
+	}
 	d := s.dispatcher
+	key := judgement.key
 	existing, loaded := s.table[key]
 	if loaded {
 		if entryExpired(existing, now) {
@@ -548,6 +561,7 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 			return handled
 		}
 	}
+	verdict := judgement.verdict
 	switch verdict.Action {
 	case ActionFlow:
 		if verdict.Port != nil {
@@ -560,11 +574,11 @@ func (s *ForwardStage) install(key flowKey, packet *forwardPacket, raw []byte, m
 				return true
 			}
 			if result == createFlowExhausted {
+				judgement.exhausted = true
 				if now-s.exhaustedLogAt >= int64(exhaustedLogInterval) {
 					s.exhaustedLogAt = now
 					d.logger.Warn("port selector range exhausted, rejecting flow to ", packet.destination)
 				}
-				s.installSimple(key, ActionReject, packet.protocol, now)
 				s.stageReject(packet, raw, meta)
 				return true
 			}
@@ -702,11 +716,11 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if nat.routed {
 		natAddress = packet.source.Addr()
 	}
-	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
+	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
 	if !reserved {
 		rangedPort, isRanged := portCapability[PortWithSelectorRange](verdict.Port)
 		if isRanged && rangedPort.ExpandSelectorRanges(packet.protocol) {
-			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
+			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
 		}
 		if !reserved {
 			return nil, createFlowExhausted
@@ -1337,6 +1351,7 @@ func (s *ForwardStage) ReturnParsed(packet []byte, meta ForwardFrameMeta, parsed
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardFlow, *rewriteRule) {
 	key := parsed.flowKey()
+	key.user = ""
 	flow := r.nat.lookup(key)
 	if flow != nil {
 		if flow.owner.dispatcher != r.dispatcher {

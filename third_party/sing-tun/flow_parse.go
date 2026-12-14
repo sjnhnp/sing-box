@@ -8,6 +8,7 @@ import (
 )
 
 type flowKey struct {
+	user        string
 	protocol    uint8
 	source      netip.AddrPort
 	destination netip.AddrPort
@@ -18,6 +19,7 @@ func (k flowKey) reversed() flowKey {
 }
 
 type forwardPacket struct {
+	user         string
 	ipVersion    uint8
 	protocol     uint8
 	network      []byte
@@ -33,7 +35,7 @@ type forwardPacket struct {
 }
 
 func (p *forwardPacket) flowKey() flowKey {
-	return flowKey{protocol: p.protocol, source: p.source, destination: p.destination}
+	return flowKey{user: p.user, protocol: p.protocol, source: p.source, destination: p.destination}
 }
 
 func (p *forwardPacket) addressSlices() ([]byte, []byte) {
@@ -113,6 +115,7 @@ func (p *forwardPacket) parseFragment(id uint32, offset int, more bool, payload 
 
 func (p *forwardPacket) fragmentKey() fragmentKey {
 	return fragmentKey{
+		user:        p.user,
 		source:      p.source.Addr(),
 		destination: p.destination.Addr(),
 		protocol:    p.protocol,
