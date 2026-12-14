@@ -440,7 +440,6 @@ jobs:
               bash custom/.github/scripts/generate-registry.sh
               echo -n "${{ needs.strategy_matrix.outputs.build_tags }},with_purego" > sing-box/release/DEFAULT_BUILD_TAGS_WINDOWS
               echo -n "${{ needs.strategy_matrix.outputs.build_tags }},with_purego" > sing-box/release/DEFAULT_BUILD_TAGS_OTHERS
-              cd sing-box && go mod tidy && cd ..
               ;;
             full)
               echo "Using upstream registry files (full mode)..."
@@ -464,7 +463,6 @@ jobs:
                 export OUTPUT_DIR="sing-box/include"
                 chmod +x custom/.github/scripts/generate-registry.sh
                 bash custom/.github/scripts/generate-registry.sh
-                cd sing-box && go mod tidy && cd ..
               fi
               ;;
             custom)
@@ -490,7 +488,6 @@ jobs:
               bash custom/.github/scripts/generate-registry.sh
               echo -n "${{ needs.strategy_matrix.outputs.build_tags }},with_purego" > sing-box/release/DEFAULT_BUILD_TAGS_WINDOWS
               echo -n "${{ needs.strategy_matrix.outputs.build_tags }},with_purego" > sing-box/release/DEFAULT_BUILD_TAGS_OTHERS
-              cd sing-box && go mod tidy && cd ..
               ;;
           esac
 
@@ -549,11 +546,20 @@ jobs:
           jq --arg tags "$TAGS" '.build.tags = ($tags | split(",") | map(select(length > 0)) | unique)' \
             experimental/libbox/ffi.json > experimental/libbox/ffi.json.tmp
           mv experimental/libbox/ffi.json.tmp experimental/libbox/ffi.json
-          go tool sing-ffi build experimental/libbox/ffi.json \
-            --platform android-main \
-            --target android/arm64 \
-            --set "VERSION=${VERSION}" \
-            --set "OUT=$(pwd)"
+          for i in 1 2 3; do
+            if go tool sing-ffi build experimental/libbox/ffi.json \
+              --platform android-main \
+              --target android/arm64 \
+              --set "VERSION=${VERSION}" \
+              --set "OUT=$(pwd)"; then
+              break
+            fi
+            if [ "$i" -eq 3 ]; then
+              exit 1
+            fi
+            echo "sing-ffi build attempt $i failed, retrying in 5s..."
+            sleep 5
+          done
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
           GOTOOLCHAIN: local
