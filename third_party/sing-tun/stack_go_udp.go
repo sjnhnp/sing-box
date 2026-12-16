@@ -144,7 +144,7 @@ func (e *goEngine) processUDPSegments(frame *goFrame) {
 		buffer := e.gsoSlots.slot(index)
 		buffer.Truncate(e.gsoSizes[index])
 		options.PostReturn(buffer)
-		e.gsoFrame = goFrame{buffer: buffer, meta: ForwardFrameMeta{user: meta.user, dataValid: meta.needsChecksum || meta.dataValid}}
+		e.gsoFrame = goFrame{buffer: buffer, meta: ForwardFrameMeta{dataValid: meta.needsChecksum || meta.dataValid}}
 		e.processFrame(&e.gsoFrame)
 	}
 	e.gsoFrame = goFrame{}
@@ -188,7 +188,6 @@ func (e *goEngine) demuxUDP(packetBuffer *buf.Buffer, meta ForwardFrameMeta, par
 	source := M.SocksaddrFromNetIP(parsed.source)
 	destination := M.SocksaddrFromNetIP(parsed.destination)
 	key := e.udpNat.sessionKey(source, destination)
-	key.user = parsed.user
 	userData := &e.udpUserData
 	*userData = goUDPUserData{
 		engine:    e,
@@ -298,7 +297,7 @@ func (s *Go) prepareUDPConnection(source M.Socksaddr, destination M.Socksaddr, u
 	if directory.udpFlows != nil {
 		directory.udpFlows[data.key] = writer
 	}
-	return true, s.connectionContext(data.key.user), writer, writer.handleSessionClose
+	return true, s.ctx, writer, writer.handleSessionClose
 }
 
 func (s *Go) OpenUDPSession(source netip.AddrPort) error {

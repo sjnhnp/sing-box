@@ -68,7 +68,6 @@ const (
 )
 
 type udpNatSessionKey struct {
-	user            string
 	sourceAddr      netip.Addr
 	destinationAddr netip.Addr
 	sourcePort      uint16
@@ -344,13 +343,7 @@ func (s *UDPNat) unregisterClass(conn *UDPNatConn) {
 }
 
 func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
-	s.newPacket(bufferSlices, source, destination, userData, "")
-}
-
-func (s *UDPNat) newPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any, user string) {
-	key := s.sessionKey(source, destination)
-	key.user = user
-	conn, ok := s.getOrCreate(key, source, destination, userData, nil)
+	conn, ok := s.getOrCreate(s.sessionKey(source, destination), source, destination, userData, nil)
 	if !ok {
 		return
 	}

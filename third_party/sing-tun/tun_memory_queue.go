@@ -12,9 +12,9 @@ type OutboundQueue struct {
 	tun              *MemoryTun
 	handler          func(packets []*buf.Buffer)
 	access           sync.Mutex
-	control          goPacketRing[goPacketEntry]
-	datagram         goPacketRing[goPacketEntry]
-	data             goPacketRing[goPacketEntry]
+	control          goPacketRing
+	datagram         goPacketRing
+	data             goPacketRing
 	dataTurn         bool
 	dataQueued       atomic.Int32
 	transmitInterest bool
@@ -28,9 +28,9 @@ func (t *MemoryTun) NewOutboundQueue(handler func(packets []*buf.Buffer)) *Outbo
 	queue := &OutboundQueue{
 		tun:         t,
 		handler:     handler,
-		control:     newGoPacketRing[goPacketEntry](2 * t.batchSize),
-		datagram:    newGoPacketRing[goPacketEntry](2 * t.batchSize),
-		data:        newGoPacketRing[goPacketEntry](2 * t.batchSize),
+		control:     newGoPacketRing(2 * t.batchSize),
+		datagram:    newGoPacketRing(2 * t.batchSize),
+		data:        newGoPacketRing(2 * t.batchSize),
 		readerWake:  make(goSignal, 1),
 		closeSignal: make(chan struct{}),
 	}
@@ -119,14 +119,14 @@ func (q *OutboundQueue) drain(buffers []*buf.Buffer) int {
 	q.access.Lock()
 	count := 0
 	for count < len(buffers) {
-		entry := q.popLocked()
-		if entry.packet == nil {
+		buffer, owner, segmentEnd := q.popLocked()
+		if buffer == nil {
 			break
 		}
-		if entry.owner != nil {
-			entry.owner.frameDequeued(entry.packet.Len(), entry.segmentEnd)
+		if owner != nil {
+			owner.frameDequeued(buffer.Len(), segmentEnd)
 		}
-		buffers[count] = entry.packet
+		buffers[count] = buffer
 		count++
 	}
 	writable := q.transmitInterest && !q.data.full()
@@ -144,7 +144,7 @@ func (q *OutboundQueue) emptyLocked() bool {
 	return q.control.empty() && q.datagram.empty() && q.data.empty()
 }
 
-func (q *OutboundQueue) popLocked() goPacketEntry {
+func (q *OutboundQueue) popLocked() (*buf.Buffer, *GoConn, uint64) {
 	if !q.control.empty() {
 		return q.control.pop()
 	}
@@ -157,7 +157,7 @@ func (q *OutboundQueue) popLocked() goPacketEntry {
 		q.dataQueued.Add(-1)
 		return q.data.pop()
 	}
-	return goPacketEntry{}
+	return nil, nil, 0
 }
 
 func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
@@ -206,20 +206,20 @@ func (q *OutboundQueue) enqueue(packet *buf.Buffer, fragments [][]byte, class go
 	return nil
 }
 
-func (q *OutboundQueue) pushLocked(ring *goPacketRing[goPacketEntry], packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
+func (q *OutboundQueue) pushLocked(ring *goPacketRing, packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
 	if owner != nil {
 		owner.frameEnqueued(packet.Len())
 	}
 	if ring == &q.data {
 		q.dataQueued.Add(1)
 	}
-	ring.push(goPacketEntry{packet: packet, owner: owner, segmentEnd: segmentEnd})
+	ring.push(packet, owner, segmentEnd)
 }
 
 const goPacketRingInitialSize = 16
 
-type goPacketRing[T interface{ release() }] struct {
-	entries  []T
+type goPacketRing struct {
+	entries  []goPacketEntry
 	capacity int
 	head     int
 	count    int
@@ -231,52 +231,48 @@ type goPacketEntry struct {
 	segmentEnd uint64
 }
 
-func (p goPacketEntry) release() {
-	if p.owner != nil {
-		p.owner.frameDequeued(p.packet.Len(), p.segmentEnd)
-	}
-	p.packet.Release()
+func newGoPacketRing(capacity int) goPacketRing {
+	return goPacketRing{capacity: capacity}
 }
 
-func newGoPacketRing[T interface{ release() }](capacity int) goPacketRing[T] {
-	return goPacketRing[T]{capacity: capacity}
-}
-
-func (r *goPacketRing[T]) empty() bool {
+func (r *goPacketRing) empty() bool {
 	return r.count == 0
 }
 
-func (r *goPacketRing[T]) full() bool {
+func (r *goPacketRing) full() bool {
 	return r.count >= r.capacity
 }
 
-func (r *goPacketRing[T]) push(entry T) {
+func (r *goPacketRing) push(packet *buf.Buffer, owner *GoConn, segmentEnd uint64) {
 	if r.count == len(r.entries) {
 		size := max(2*len(r.entries), goPacketRingInitialSize)
 		if r.count < r.capacity {
 			size = min(size, r.capacity)
 		}
-		entries := make([]T, size)
+		entries := make([]goPacketEntry, size)
 		copied := copy(entries, r.entries[r.head:])
 		copy(entries[copied:], r.entries[:r.head])
 		r.entries = entries
 		r.head = 0
 	}
-	r.entries[(r.head+r.count)%len(r.entries)] = entry
+	r.entries[(r.head+r.count)%len(r.entries)] = goPacketEntry{packet: packet, owner: owner, segmentEnd: segmentEnd}
 	r.count++
 }
 
-func (r *goPacketRing[T]) pop() T {
+func (r *goPacketRing) pop() (*buf.Buffer, *GoConn, uint64) {
 	entry := r.entries[r.head]
-	var zero T
-	r.entries[r.head] = zero
+	r.entries[r.head] = goPacketEntry{}
 	r.head = (r.head + 1) % len(r.entries)
 	r.count--
-	return entry
+	return entry.packet, entry.owner, entry.segmentEnd
 }
 
-func (r *goPacketRing[T]) releaseAll() {
+func (r *goPacketRing) releaseAll() {
 	for !r.empty() {
-		r.pop().release()
+		packet, owner, segmentEnd := r.pop()
+		if owner != nil {
+			owner.frameDequeued(packet.Len(), segmentEnd)
+		}
+		packet.Release()
 	}
 }

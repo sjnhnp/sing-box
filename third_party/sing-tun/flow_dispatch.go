@@ -34,6 +34,9 @@ const (
 	flowSweepInterval = 30 * time.Second
 	flowSweepLimit    = flowTableCapacity / int(flowTombstoneTimeout/flowSweepInterval)
 
+	mapShrinkThreshold = 256
+	mapShrinkRatio     = 4
+
 	flowHoldCapacity = 512
 	flowHoldPerFlow  = 128
 )
@@ -44,7 +47,6 @@ type ForwardWriteback interface {
 }
 
 type ForwardFrameMeta struct {
-	user           string
 	needsChecksum  bool
 	dataValid      bool
 	checksumStart  uint16
@@ -196,6 +198,7 @@ type ForwardStage struct {
 	resume     func()
 	access     sync.Mutex
 	table      map[flowKey]*flowEntry
+	tablePeak  int
 	judging    map[flowKey]*flowJudgement
 	judged     []*flowJudgement
 	held       int
@@ -431,12 +434,7 @@ func (s *ForwardStage) hold(judgement *flowJudgement, packet []byte, parsed *for
 
 func (s *ForwardStage) judge(judgement *flowJudgement, firstPacket []byte) {
 	key := judgement.key
-	var verdict FlowVerdict
-	if handler, loaded := s.dispatcher.handler.(UserHandler); loaded {
-		verdict = handler.JudgeFlowWithUser(key.user, key.protocol, key.source, key.destination, firstPacket)
-	} else {
-		verdict = s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
-	}
+	verdict := s.dispatcher.handler.JudgeFlow(key.protocol, key.source, key.destination, firstPacket)
 	if verdict.Action == ActionBypass && verdict.Port != nil {
 		verdict.Action = ActionFlow
 	}
@@ -465,7 +463,6 @@ func (s *ForwardStage) ResumeJudged(process func(packet []byte, meta ForwardFram
 		for index := range judgement.packets {
 			held := &judgement.packets[index]
 			parsed, _ := parseForwardPacket(held.packet)
-			parsed.user = held.meta.user
 			parsed.transport = parsed.transport[:held.transportLength]
 			handled := s.install(judgement, &parsed, held.packet, &held.meta, now)
 			if !handled {
@@ -716,11 +713,11 @@ func (s *ForwardStage) createFlow(packet *forwardPacket, verdict FlowVerdict) (*
 	if nat.routed {
 		natAddress = packet.source.Addr()
 	}
-	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
+	reservation, reserved := nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
 	if !reserved {
 		rangedPort, isRanged := portCapability[PortWithSelectorRange](verdict.Port)
 		if isRanged && rangedPort.ExpandSelectorRanges(packet.protocol) {
-			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server, packet.user)
+			reservation, reserved = nat.reserve(s.dispatcher, packet.protocol, natAddress, packet.source, server)
 		}
 		if !reserved {
 			return nil, createFlowExhausted
@@ -1112,6 +1109,9 @@ func (s *ForwardStage) insertEntry(key flowKey, entry *flowEntry, now int64) {
 		s.evictEntries(now)
 	}
 	s.table[key] = entry
+	if len(s.table) > s.tablePeak {
+		s.tablePeak = len(s.table)
+	}
 }
 
 func (s *ForwardStage) evictEntries(now int64) {
@@ -1151,6 +1151,14 @@ func (s *ForwardStage) sweep(now int64) {
 		if visited >= flowSweepLimit {
 			break
 		}
+	}
+	if s.tablePeak > mapShrinkThreshold && len(s.table) <= s.tablePeak/mapShrinkRatio {
+		table := make(map[flowKey]*flowEntry, len(s.table))
+		for key, entry := range s.table {
+			table[key] = entry
+		}
+		s.table = table
+		s.tablePeak = len(table)
 	}
 }
 
@@ -1351,7 +1359,6 @@ func (s *ForwardStage) ReturnParsed(packet []byte, meta ForwardFrameMeta, parsed
 
 func (r *portReturn) matchReverse(parsed *forwardPacket) (*forwardFlow, *rewriteRule) {
 	key := parsed.flowKey()
-	key.user = ""
 	flow := r.nat.lookup(key)
 	if flow != nil {
 		if flow.owner.dispatcher != r.dispatcher {
