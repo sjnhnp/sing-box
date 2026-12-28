@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"maps"
@@ -46,9 +45,10 @@ func kernelTCPWrite(conn net.Conn, payload []byte, buffered bool) error {
 }
 
 func TestGoKernelTCPLifecycle(t *testing.T) {
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	for _, congestion := range slices.Sorted(maps.Keys(goCongestionRegistry)) {
 		t.Run(congestion, func(algorithmTest *testing.T) {
-			fixture, traffic := newKernelTCPFixture(algorithmTest, kernelStackConfig{mtu: 1500, congestion: congestion}, kernelTCPConfig{})
+			fixture, traffic := newKernelTCPFixture(algorithmTest, kernelStackConfig{device: device, congestion: congestion}, kernelTCPConfig{})
 			for _, ipv6 := range []bool{false, true} {
 				for _, writer := range []string{"write", "buffer", "splice"} {
 					for _, scenario := range []struct {
@@ -78,7 +78,10 @@ func TestGoKernelTCPLifecycle(t *testing.T) {
 								go func() { written <- kernelTCPWrite(server, payload, writer == "buffer") }()
 								received := make([]byte, len(payload))
 								_, err := io.ReadFull(client, received)
-								if err != nil || !bytes.Equal(received, payload) {
+								if err == nil {
+									err = kernelCheckPayload(client, received, payload)
+								}
+								if err != nil {
 									test.Fatalf("stream before close: %v", err)
 								}
 								err = kernelTCPResult(test, written, "write before close")
@@ -112,12 +115,12 @@ func TestGoKernelTCPLifecycle(t *testing.T) {
 }
 
 func TestGoKernelTCPSendBudget(t *testing.T) {
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	for _, congestion := range slices.Sorted(maps.Keys(goCongestionRegistry)) {
 		for _, phase := range []string{"ack", "control"} {
 			for _, overlap := range []int{0, goInitialWindow / 2, goInitialWindow - 1} {
 				for _, buffered := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s/%s/overlap=%d/buffer=%v", congestion, phase, overlap, buffered), func(test *testing.T) {
-						test.Parallel()
 						var stage atomic.Int32
 						var window atomic.Uint32
 						entered := make(chan struct{})
@@ -137,7 +140,7 @@ func TestGoKernelTCPSendBudget(t *testing.T) {
 								<-release
 							}
 						}
-						fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{mtu: 1500, congestion: congestion}, kernelTCPConfig{checkpoint: checkpoint})
+						fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{device: device, congestion: congestion}, kernelTCPConfig{checkpoint: checkpoint})
 						resumeOnce := sync.OnceFunc(func() { close(resume) })
 						releaseOnce := sync.OnceFunc(func() { close(release) })
 						test.Cleanup(resumeOnce)
@@ -174,7 +177,10 @@ func TestGoKernelTCPSendBudget(t *testing.T) {
 						expected := slices.Concat(overlapping, payload)
 						received := make([]byte, len(expected))
 						_, err = io.ReadFull(client, received)
-						if err != nil || !bytes.Equal(received, expected) {
+						if err == nil {
+							err = kernelCheckPayload(client, received, expected)
+						}
+						if err != nil {
 							test.Fatalf("stream after ACK backpressure: %v", err)
 						}
 						traffic.await(test, server, "send budget stream ACK processing", func(flow kernelTCPFlow) bool {
@@ -188,6 +194,7 @@ func TestGoKernelTCPSendBudget(t *testing.T) {
 }
 
 func TestGoKernelTCPWaiting(t *testing.T) {
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	previous := runtime.GOMAXPROCS(2)
 	defer runtime.GOMAXPROCS(previous)
 	for _, congestion := range slices.Sorted(maps.Keys(goCongestionRegistry)) {
@@ -203,7 +210,7 @@ func TestGoKernelTCPWaiting(t *testing.T) {
 						close(ready)
 					}
 				}
-				fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{mtu: 1500, congestion: congestion}, kernelTCPConfig{receiveDelay: 100 * time.Millisecond, checkpoint: checkpoint})
+				fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{device: device, congestion: congestion}, kernelTCPConfig{receiveDelay: 40 * time.Millisecond, checkpoint: checkpoint})
 				client, server := fixture.pair(test, false)
 				size := goInitialWindow * int(server.effectiveMSS.Load())
 				warmup := kernelPayload(size, 31)
@@ -212,8 +219,9 @@ func TestGoKernelTCPWaiting(t *testing.T) {
 				go func() {
 					received := make([]byte, len(warmup)+len(payload))
 					_, readErr := io.ReadFull(client, received)
-					if readErr == nil && !bytes.Equal(received, slices.Concat(warmup, payload)) {
-						readErr = io.ErrUnexpectedEOF
+					if readErr == nil {
+						expected := slices.Concat(warmup, payload)
+						readErr = kernelCheckPayload(client, received, expected)
 					}
 					readResult <- readErr
 				}()
@@ -311,6 +319,7 @@ func kernelTCPRecoveryFilter(pattern string, start, end uint64, mss, round int) 
 }
 
 func TestGoKernelTCPRecovery(t *testing.T) {
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	for _, congestion := range slices.Sorted(maps.Keys(goCongestionRegistry)) {
 		for _, negotiation := range []struct {
 			name   string
@@ -321,13 +330,15 @@ func TestGoKernelTCPRecovery(t *testing.T) {
 			{name: "legacy", config: kernelTCPConfig{disableSACK: true, disableTimestamps: true}},
 		} {
 			t.Run(congestion+"/"+negotiation.name, func(configTest *testing.T) {
-				configTest.Parallel()
-				fixture, traffic := newKernelTCPFixture(configTest, kernelStackConfig{mtu: 1500, congestion: congestion}, negotiation.config)
+				fixture, traffic := newKernelTCPFixture(configTest, kernelStackConfig{device: device, congestion: congestion}, negotiation.config)
+				var transfers sync.WaitGroup
+				runTransfer := func(name string, run func(*testing.T)) {
+					transfers.Go(func() { configTest.Run(name, run) })
+				}
 				for _, ipv6 := range []bool{false, true} {
 					for _, writer := range []string{"write", "buffer", "splice"} {
 						for _, pattern := range []string{"tail", "head", "burst", "holes", "reorder", "duplicate_ack", "ack_loss", "fin"} {
-							configTest.Run(fmt.Sprintf("ipv6=%v/%s/%s", ipv6, writer, pattern), func(test *testing.T) {
-								test.Parallel()
+							runTransfer(fmt.Sprintf("ipv6=%v/%s/%s", ipv6, writer, pattern), func(test *testing.T) {
 								client, sender, conn := traffic.pair(test, fixture, ipv6, writer)
 								mss := int(conn.effectiveMSS.Load())
 								start := uint64(1)
@@ -350,7 +361,10 @@ func TestGoKernelTCPRecovery(t *testing.T) {
 									}
 									received := make([]byte, length)
 									n, readErr := io.ReadFull(client, received)
-									if readErr != nil || !bytes.Equal(received, payload) {
+									if readErr == nil {
+										readErr = kernelCheckPayload(client, received, payload)
+									}
+									if readErr != nil {
 										flow := traffic.snapshot(conn.key)
 										test.Fatalf("round %d: delivered %d/%d bytes: %v; invariant=%q; recent TCP events: %+v", round, n, length, readErr, flow.failure, flow.events[max(0, len(flow.events)-16):])
 									}
@@ -386,23 +400,21 @@ func TestGoKernelTCPRecovery(t *testing.T) {
 						}
 					}
 				}
+				transfers.Wait()
 			})
 		}
 	}
 }
 
 func TestGoKernelTCPTransmitLifetime(t *testing.T) {
-	devices := make(chan struct{}, 8)
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	for _, congestion := range slices.Sorted(maps.Keys(goCongestionRegistry)) {
 		for _, ipv6 := range []bool{false, true} {
 			for _, writer := range []string{"write", "buffer", "splice"} {
 				for _, shutdown := range []string{"peer_reset", "stack_close"} {
 					for _, shape := range []string{"first", "short", "partial", "multiple"} {
 						t.Run(fmt.Sprintf("%s/ipv6=%v/%s/%s/%s", congestion, ipv6, writer, shutdown, shape), func(test *testing.T) {
-							test.Parallel()
-							devices <- struct{}{}
-							test.Cleanup(func() { <-devices })
-							fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{mtu: 1500, congestion: congestion}, kernelTCPConfig{})
+							fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{device: device, congestion: congestion}, kernelTCPConfig{})
 							client, sender, conn := traffic.pair(test, fixture, ipv6, writer)
 							barrier := newKernelTCPBarrier(test)
 							mss := int(conn.effectiveMSS.Load())

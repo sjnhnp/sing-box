@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -31,7 +31,7 @@ func kernelListen(t *testing.T, fixture *kernelStackFixture, ipv6 bool) (*net.TC
 	return listener, listener.Addr().(*net.TCPAddr).AddrPort()
 }
 
-func kernelAcceptTCP(t *testing.T, listener *net.TCPListener) *net.TCPConn {
+func kernelAcceptTCP(t *testing.T, fixture *kernelStackFixture, listener *net.TCPListener) *net.TCPConn {
 	t.Helper()
 	listener.SetDeadline(time.Now().Add(3 * time.Second))
 	conn, err := listener.AcceptTCP()
@@ -39,6 +39,8 @@ func kernelAcceptTCP(t *testing.T, listener *net.TCPListener) *net.TCPConn {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
+	fixture.diagnostics.registerConn(t, conn)
+	t.Cleanup(func() { fixture.diagnostics.captureOnFailure(t) })
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	return conn
 }
@@ -51,13 +53,13 @@ func TestGoMemoryDial(t *testing.T) {
 				listener, address := kernelListen(test, fixture, ipv6)
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				conn, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), address)
+				conn, err := fixture.dialTCP(test, ctx, fixture.kernelAddress(ipv6).Next(), address)
 				if err != nil {
 					test.Fatal(err)
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				server := kernelAcceptTCP(test, listener)
+				server := kernelAcceptTCP(test, fixture, listener)
 				if conn.RemoteAddr().String() != address.String() {
 					test.Fatalf("remote address %s, want %s", conn.RemoteAddr(), address)
 				}
@@ -79,11 +81,11 @@ func TestGoMemoryDial(t *testing.T) {
 			})
 			addressTest.Run("close", func(test *testing.T) {
 				listener, address := kernelListen(test, fixture, ipv6)
-				conn, err := fixture.stack.DialTCP(context.Background(), fixture.kernelAddress(ipv6).Next(), address)
+				conn, err := fixture.dialTCP(test, context.Background(), fixture.kernelAddress(ipv6).Next(), address)
 				if err != nil {
 					test.Fatal(err)
 				}
-				server := kernelAcceptTCP(test, listener)
+				server := kernelAcceptTCP(test, fixture, listener)
 				_, err = conn.Write([]byte("hello"))
 				if err != nil {
 					test.Fatal(err)
@@ -104,7 +106,7 @@ func TestGoMemoryDial(t *testing.T) {
 				listener, address := kernelListen(test, fixture, ipv6)
 				listener.Close()
 				started := time.Now()
-				_, err := fixture.stack.DialTCP(context.Background(), fixture.kernelAddress(ipv6).Next(), address)
+				_, err := fixture.dialTCP(test, context.Background(), fixture.kernelAddress(ipv6).Next(), address)
 				if !errors.Is(err, syscall.ECONNREFUSED) {
 					test.Fatalf("dial to a closed port returned %v", err)
 				}
@@ -124,7 +126,7 @@ func TestGoMemoryDial(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				defer cancel()
-				_, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), destination)
+				_, err := fixture.dialTCP(test, ctx, fixture.kernelAddress(ipv6).Next(), destination)
 				if !E.IsMulti(err, syscall.EHOSTUNREACH, syscall.ENETUNREACH) {
 					test.Fatalf("dial to an unroutable address returned %v", err)
 				}
@@ -134,7 +136,7 @@ func TestGoMemoryDial(t *testing.T) {
 				fixture.bridge.pauseOutbound(true)
 				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 				defer cancel()
-				_, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), address)
+				_, err := fixture.dialTCP(test, ctx, fixture.kernelAddress(ipv6).Next(), address)
 				fixture.bridge.pauseOutbound(false)
 				if !errors.Is(err, context.DeadlineExceeded) {
 					test.Fatalf("cancelled dial returned %v", err)
@@ -156,7 +158,7 @@ func TestGoMemoryDial(t *testing.T) {
 				started := time.Now()
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				conn, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), address)
+				conn, err := fixture.dialTCP(test, ctx, fixture.kernelAddress(ipv6).Next(), address)
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -164,7 +166,7 @@ func TestGoMemoryDial(t *testing.T) {
 				if time.Since(started) < goSynRetransmit {
 					test.Fatalf("handshake completed in %v with the first SYN dropped", time.Since(started))
 				}
-				server := kernelAcceptTCP(test, listener)
+				server := kernelAcceptTCP(test, fixture, listener)
 				err = kernelTransfer(conn, server, kernelPayload(64<<10, 5), false)
 				if err != nil {
 					test.Fatal(err)
@@ -172,13 +174,13 @@ func TestGoMemoryDial(t *testing.T) {
 			})
 			addressTest.Run("stall", func(test *testing.T) {
 				listener, address := kernelListen(test, fixture, ipv6)
-				conn, err := fixture.stack.DialTCP(context.Background(), fixture.kernelAddress(ipv6).Next(), address)
+				conn, err := fixture.dialTCP(test, context.Background(), fixture.kernelAddress(ipv6).Next(), address)
 				if err != nil {
 					test.Fatal(err)
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				server := kernelAcceptTCP(test, listener)
+				server := kernelAcceptTCP(test, fixture, listener)
 				payload := kernelPayload(2<<20, 61)
 				fixture.bridge.pauseOutbound(true)
 				result := make(chan error, 1)
@@ -214,6 +216,8 @@ func TestGoMemoryUDP(t *testing.T) {
 					test.Fatal(err)
 				}
 				defer peer.Close()
+				fixture.diagnostics.registerConn(test, socket, peer)
+				test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 				peer.SetDeadline(time.Now().Add(3 * time.Second))
 				storage := make([]byte, 65535)
 				for index, size := range []int{1, 1200, 9000, kernelMaxDatagram} {
@@ -229,8 +233,8 @@ func TestGoMemoryUDP(t *testing.T) {
 					if source.String() != peer.LocalAddr().String() {
 						test.Fatalf("size=%d: source %s, want %s", size, source, peer.LocalAddr())
 					}
-					if !bytes.Equal(storage[:n], payload) {
-						test.Fatalf("size=%d: received %d bytes with corrupted payload", size, n)
+					if err = kernelCheckPayload(socket, storage[:n], payload); err != nil {
+						test.Fatalf("size=%d: received %d bytes with corrupted payload: %v", size, n, err)
 					}
 					_, err = socket.WriteTo(payload, source)
 					if err != nil {
@@ -240,8 +244,8 @@ func TestGoMemoryUDP(t *testing.T) {
 					if readErr != nil {
 						test.Fatalf("size=%d: reply: %v", size, readErr)
 					}
-					if !bytes.Equal(storage[:n], payload) {
-						test.Fatalf("size=%d: reply carried %d bytes with corrupted payload", size, n)
+					if err = kernelCheckPayload(peer, storage[:n], payload); err != nil {
+						test.Fatalf("size=%d: reply carried %d bytes with corrupted payload: %v", size, n, err)
 					}
 				}
 			})
@@ -380,13 +384,13 @@ func TestGoMemoryNoHandler(t *testing.T) {
 			})
 			addressTest.Run("dial", func(test *testing.T) {
 				listener, address := kernelListen(test, fixture, ipv6)
-				conn, err := fixture.stack.DialTCP(context.Background(), fixture.kernelAddress(ipv6).Next(), address)
+				conn, err := fixture.dialTCP(test, context.Background(), fixture.kernelAddress(ipv6).Next(), address)
 				if err != nil {
 					test.Fatal(err)
 				}
 				defer conn.Close()
 				conn.SetDeadline(time.Now().Add(10 * time.Second))
-				server := kernelAcceptTCP(test, listener)
+				server := kernelAcceptTCP(test, fixture, listener)
 				err = kernelTransfer(server, conn, kernelPayload(256<<10, 11), false)
 				if err != nil {
 					test.Fatal(err)
@@ -416,7 +420,10 @@ func TestGoMemoryOutboundReply(t *testing.T) {
 			received := make([]byte, 1500)
 			n, err := client.Read(received)
 			elapsed := time.Since(started)
-			if err != nil || !bytes.Equal(received[:n], payload) {
+			if err == nil {
+				err = kernelCheckPayload(client, received[:n], payload)
+			}
+			if err != nil {
 				test.Fatalf("reply: %x, %v", received[:n], err)
 			}
 			if elapsed > 100*time.Millisecond {
@@ -473,7 +480,10 @@ func TestGoMemoryOutboundBound(t *testing.T) {
 	}
 	client.SetReadDeadline(time.Now().Add(time.Second))
 	n, err := client.Read(received)
-	if err != nil || !bytes.Equal(received[:n], marker) {
+	if err == nil {
+		err = kernelCheckPayload(client, received[:n], marker)
+	}
+	if err != nil {
 		t.Fatalf("reply after backlog: %x, %v", received[:n], err)
 	}
 }
@@ -498,7 +508,7 @@ func TestGoMemoryControlPriority(t *testing.T) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		dialConn, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(false).Next(), address)
+		dialConn, err := fixture.dialTCP(t, ctx, fixture.kernelAddress(false).Next(), address)
 		if err == nil {
 			dialConn.Close()
 		}
@@ -507,7 +517,7 @@ func TestGoMemoryControlPriority(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	resumed := time.Now()
 	fixture.bridge.pauseOutbound(false)
-	server := kernelAcceptTCP(t, listener)
+	server := kernelAcceptTCP(t, fixture, listener)
 	server.Close()
 	err := <-dialed
 	if err != nil {
@@ -528,7 +538,7 @@ func TestGoMemoryPathMTU(t *testing.T) {
 		reply, built := BuildICMPError(packet, ICMPErrorPacketTooBig, netip.Addr{}, header.IPv6MinimumMTU, 0)
 		if built {
 			tooBig.Add(1)
-			fixture.memoryTun.WritePackets([][]byte{reply})
+			fixture.memoryTun.WriteBuffers([]*buf.Buffer{buf.As(reply)})
 		}
 		return false
 	})
@@ -554,8 +564,8 @@ func TestGoMemoryPathMTU(t *testing.T) {
 			if err != nil {
 				test.Fatal(err)
 			}
-			if !bytes.Equal(received, payload) {
-				test.Fatal("payload corrupted")
+			if err = kernelCheckPayload(kernel, received, payload); err != nil {
+				test.Fatal("payload corrupted: ", err)
 			}
 			if tooBig.Load() == 0 {
 				test.Fatal("no segment exceeded the path MTU")

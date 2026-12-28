@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,9 @@ import (
 	"github.com/sagernet/sing-tun/internal/winipcfg"
 	"github.com/sagernet/sing-tun/internal/winsys"
 	"github.com/sagernet/sing-tun/internal/wintun"
+	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	"github.com/sagernet/sing/common/control"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/windnsapi"
@@ -40,6 +44,10 @@ type NativeTun struct {
 	close       atomic.Int32
 	fwpmSession uintptr
 
+	routes                   []winipcfg.RouteData
+	skippedRoutes            []netip.Prefix
+	routeAccess              sync.Mutex
+	networkCallback          *list.Element[NetworkUpdateCallback]
 	routeFamilies            []winipcfg.AddressFamily
 	interfaceAccess          sync.Mutex
 	forwardingWarned         []interfaceFamily
@@ -72,7 +80,7 @@ func New(options Options) (WinTun, error) {
 	}
 	nativeTun.session = session
 	nativeTun.readWait = session.ReadWaitEvent()
-	err = nativeTun.configure()
+	err = nativeTun.configure(nil)
 	if err != nil {
 		session.End()
 		adapter.Close()
@@ -81,96 +89,94 @@ func New(options Options) (WinTun, error) {
 	return nativeTun, nil
 }
 
-func (t *NativeTun) configure() error {
+func (t *NativeTun) configure(previous *Options) error {
 	if t.options.EXP_ExternalConfiguration {
 		return nil
 	}
 	luid := winipcfg.LUID(t.adapter.LUID())
-	if len(t.options.Inet4Address) > 0 {
-		err := luid.SetIPAddressesForFamily(winipcfg.AddressFamily(windows.AF_INET), t.options.Inet4Address)
-		if err != nil {
-			return E.Cause(err, "set ipv4 address")
+	var old4, old6 []netip.Prefix
+	if previous != nil {
+		old4, old6 = previous.Inet4Address, previous.Inet6Address
+	}
+	for _, family := range []winipcfg.AddressFamily{windows.AF_INET, windows.AF_INET6} {
+		old, addresses := old4, t.options.Inet4Address
+		if family == windows.AF_INET6 {
+			old, addresses = old6, t.options.Inet6Address
 		}
-		if t.options.DNSModeOrDefault() != DNSModeDisabled {
-			dnsServers, err := t.options.Inet4DNSAddress()
+		if len(old) == 0 && len(addresses) == 0 {
+			continue
+		}
+		if previous == nil {
+			err := luid.SetIPAddressesForFamily(family, addresses)
 			if err != nil {
-				return err
-			}
-			err = luid.SetDNS(winipcfg.AddressFamily(windows.AF_INET), dnsServers, nil)
-			if err != nil {
-				return E.Cause(err, "set ipv4 dns")
+				return E.Cause(err, "set ", addressFamilyName(family), " address")
 			}
 		} else {
-			err = luid.SetDNS(winipcfg.AddressFamily(windows.AF_INET), nil, nil)
-			if err != nil {
-				return E.Cause(err, "set ipv4 dns")
+			for _, address := range difference(old, addresses) {
+				err := luid.DeleteIPAddress(address)
+				if err != nil {
+					return E.Cause(err, "delete address ", address)
+				}
+			}
+			for _, address := range difference(addresses, old) {
+				err := luid.AddIPAddress(address)
+				if err != nil {
+					return E.Cause(err, "add address ", address)
+				}
 			}
 		}
-	}
-	if len(t.options.Inet6Address) > 0 {
-		err := luid.SetIPAddressesForFamily(winipcfg.AddressFamily(windows.AF_INET6), t.options.Inet6Address)
-		if err != nil {
-			return E.Cause(err, "set ipv6 address")
+		if len(addresses) == 0 {
+			if err := luid.FlushDNS(family); err != nil {
+				return E.Cause(err, "clear ", addressFamilyName(family), " dns")
+			}
+			continue
 		}
-		if t.options.DNSModeOrDefault() != DNSModeDisabled {
-			dnsServers, err := t.options.Inet6DNSAddress()
-			if err != nil {
-				return err
-			}
-			err = luid.SetDNS(winipcfg.AddressFamily(windows.AF_INET6), dnsServers, nil)
-			if err != nil {
-				return E.Cause(err, "set ipv6 dns")
-			}
-		} else {
-			err = luid.SetDNS(winipcfg.AddressFamily(windows.AF_INET6), nil, nil)
-			if err != nil {
-				return E.Cause(err, "set ipv6 dns")
-			}
-		}
-	}
-	if len(t.options.Inet4Address) > 0 || len(t.options.Inet6Address) > 0 {
-		_ = luid.DisableDNSRegistration()
-	}
-	if len(t.options.Inet4Address) > 0 {
-		inetIf, err := luid.IPInterface(winipcfg.AddressFamily(windows.AF_INET))
+		err := t.configureFamily(luid, family)
 		if err != nil {
 			return err
 		}
-		inetIf.ForwardingEnabled = true
-		inetIf.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
-		inetIf.DadTransmits = 0
-		inetIf.ManagedAddressConfigurationSupported = false
-		inetIf.OtherStatefulConfigurationSupported = false
-		inetIf.NLMTU = t.options.MTU
-		if t.options.AutoRoute {
-			inetIf.DisableDefaultRoutes = false
-			inetIf.UseAutomaticMetric = false
-			inetIf.Metric = 0
-		}
-		err = inetIf.Set()
-		if err != nil {
-			return E.Cause(err, "set ipv4 options")
-		}
 	}
-	if len(t.options.Inet6Address) > 0 {
-		inet6If, err := luid.IPInterface(winipcfg.AddressFamily(windows.AF_INET6))
+	_ = luid.DisableDNSRegistration()
+	return nil
+}
+
+func (t *NativeTun) configureFamily(luid winipcfg.LUID, family winipcfg.AddressFamily) error {
+	var dnsServers []netip.Addr
+	var err error
+	if t.options.DNSModeOrDefault() != DNSModeDisabled {
+		if family == windows.AF_INET {
+			dnsServers, err = t.options.Inet4DNSAddress()
+		} else {
+			dnsServers, err = t.options.Inet6DNSAddress()
+		}
 		if err != nil {
 			return err
 		}
-		inet6If.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
-		inet6If.DadTransmits = 0
-		inet6If.ManagedAddressConfigurationSupported = false
-		inet6If.OtherStatefulConfigurationSupported = false
-		inet6If.NLMTU = t.options.MTU
-		if t.options.AutoRoute {
-			inet6If.DisableDefaultRoutes = false
-			inet6If.UseAutomaticMetric = false
-			inet6If.Metric = 0
-		}
-		err = inet6If.Set()
-		if err != nil {
-			return E.Cause(err, "set ipv6 options")
-		}
+	}
+	err = luid.SetDNS(family, dnsServers, nil)
+	if err != nil {
+		return E.Cause(err, "set ", addressFamilyName(family), " dns")
+	}
+	row, err := luid.IPInterface(family)
+	if err != nil {
+		return err
+	}
+	if family == windows.AF_INET {
+		row.ForwardingEnabled = true
+	}
+	row.RouterDiscoveryBehavior = winipcfg.RouterDiscoveryDisabled
+	row.DadTransmits = 0
+	row.ManagedAddressConfigurationSupported = false
+	row.OtherStatefulConfigurationSupported = false
+	row.NLMTU = t.options.MTU
+	if t.options.AutoRoute {
+		row.DisableDefaultRoutes = false
+		row.UseAutomaticMetric = false
+		row.Metric = 0
+	}
+	err = row.Set()
+	if err != nil {
+		return E.Cause(err, "set ", addressFamilyName(family), " options")
 	}
 	return nil
 }
@@ -180,37 +186,31 @@ func (t *NativeTun) Name() (string, error) {
 }
 
 func (t *NativeTun) Start() error {
-	if t.options.EXP_ExternalConfiguration || !t.options.AutoRoute {
+	if t.options.EXP_ExternalConfiguration {
 		return nil
 	}
-	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
 	luid := winipcfg.LUID(t.adapter.LUID())
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	routeRanges, err := t.options.BuildAutoRouteRanges(false)
+	if t.options.AutoRoute {
+		t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
+		interfaceChangeListener, err := winipcfg.RegisterInterfaceChangeCallback(func(_ winipcfg.MibNotificationType, _ *winipcfg.MibIPInterfaceRow) {
+			t.enforceInterfaceOptions(luid)
+		})
+		if err != nil {
+			return E.Cause(err, "register interface change callback")
+		}
+		t.interfaceChangeListener = interfaceChangeListener
+		t.defaultInterfaceListener = t.options.InterfaceMonitor.RegisterCallback(func(_ *control.Interface, _ int) {
+			t.enforceInterfaceOptions(luid)
+		})
+	}
+	err := t.setRoutes(luid)
 	if err != nil {
 		return err
 	}
-	t.routeFamilies = routeFamilies(routeRanges)
-	interfaceChangeListener, err := winipcfg.RegisterInterfaceChangeCallback(func(_ winipcfg.MibNotificationType, _ *winipcfg.MibIPInterfaceRow) {
-		t.enforceInterfaceOptions(luid)
-	})
-	if err != nil {
-		return E.Cause(err, "register interface change callback")
+	if t.options.NetworkMonitor != nil {
+		t.networkCallback = t.options.NetworkMonitor.RegisterCallback(t.retrySkippedRoutes)
 	}
-	t.interfaceChangeListener = interfaceChangeListener
-	t.defaultInterfaceListener = t.options.InterfaceMonitor.RegisterCallback(func(_ *control.Interface, _ int) {
-		t.enforceInterfaceOptions(luid)
-	})
-	t.enforceInterfaceOptions(luid)
-	err = addRouteList(luid, routeRanges, gateway4, gateway6, 0)
-	if err != nil {
-		return err
-	}
-	err = windnsapi.FlushResolverCache()
-	if err != nil {
-		return err
-	}
-	if t.options.StrictRoute {
+	if t.options.AutoRoute && t.options.StrictRoute {
 		major, _, _ := windows.RtlGetNtVersionNumbers()
 		if major < 10 {
 			if t.options.Logger != nil {
@@ -528,6 +528,26 @@ retry:
 }
 
 func (t *NativeTun) ReadFunc(block func(b []byte)) error {
+	return t.readPackets(func(packet []byte) bool {
+		block(packet)
+		return false
+	})
+}
+
+func (t *NativeTun) BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffer, error) {
+	var packets []*buf.Buffer
+	err := t.readPackets(func(packet []byte) bool {
+		buffer := buf.NewSize(frontHeadroom + len(packet) + rearHeadroom)
+		buffer.Resize(frontHeadroom, 0)
+		common.Must1(buffer.Write(packet))
+		packets = append(packets, buffer)
+		return len(packets) < bufio.DefaultPacketReadBatchSize
+	})
+	return packets, err
+}
+
+func (t *NativeTun) readPackets(block func([]byte) bool) error {
+	var received bool
 	t.running.Add(1)
 	defer t.running.Done()
 retry:
@@ -544,23 +564,29 @@ retry:
 		switch errno {
 		case 0:
 			packetSize := len(packet)
-			block(packet)
+			more := block(packet)
 			t.session.ReleaseReceivePacket(packet)
 			t.rate.update(uint64(packetSize))
-			return nil
+			if !more {
+				return nil
+			}
+			received = true
 		case windows.ERROR_NO_MORE_ITEMS:
+			if received {
+				return nil
+			}
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
 				windows.WaitForSingleObject(t.readWait, windows.INFINITE)
 				goto retry
 			}
 			procyield(1)
-			continue
 		case windows.ERROR_HANDLE_EOF:
 			return os.ErrClosed
 		case windows.ERROR_INVALID_DATA:
 			return errors.New("send ring corrupt")
+		default:
+			return E.Cause(errno, "read packet")
 		}
-		return fmt.Errorf("read failed: %w", errno)
 	}
 }
 
@@ -676,6 +702,12 @@ func (t *NativeTun) transmitGather(segments [][]byte) error {
 func (t *NativeTun) Close() error {
 	var err error
 	t.closeOnce.Do(func() {
+		if t.networkCallback != nil {
+			t.options.NetworkMonitor.UnregisterCallback(t.networkCallback)
+		}
+		t.routeAccess.Lock()
+		t.skippedRoutes = nil
+		t.routeAccess.Unlock()
 		t.close.Store(1)
 		windows.SetEvent(t.readWait)
 		t.running.Wait()
@@ -692,71 +724,143 @@ func (t *NativeTun) Close() error {
 		if t.defaultInterfaceListener != nil {
 			t.options.InterfaceMonitor.UnregisterCallback(t.defaultInterfaceListener)
 		}
-		if t.options.AutoRoute {
+		if t.options.AutoRoute || len(t.routes) > 0 {
 			windnsapi.FlushResolverCache()
 		}
 	})
 	return err
 }
 
-func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
+func (t *NativeTun) UpdateOptions(tunOptions Options) error {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	t.interfaceAccess.Lock()
+	previous := t.options
 	t.options = tunOptions
+	t.interfaceAccess.Unlock()
+	err := t.configure(&previous)
+	if err != nil {
+		return err
+	}
 	if t.options.EXP_ExternalConfiguration {
 		return nil
 	}
-	if !t.options.AutoRoute {
-		return nil
-	}
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	routeRanges, err := t.options.BuildAutoRouteRanges(false)
-	if err != nil {
-		return err
-	}
-	luid := winipcfg.LUID(t.adapter.LUID())
-	err = luid.FlushRoutes(windows.AF_UNSPEC)
-	if err != nil {
-		return err
-	}
-	err = addRouteList(luid, routeRanges, gateway4, gateway6, 0)
-	if err != nil {
-		return err
-	}
-	err = windnsapi.FlushResolverCache()
-	if err != nil {
-		return err
-	}
-	return nil
+	return t.setRoutes(winipcfg.LUID(t.adapter.LUID()))
 }
 
-func addRouteList(luid winipcfg.LUID, destinations []netip.Prefix, gateway4 netip.Addr, gateway6 netip.Addr, metric uint32) error {
-	row := winipcfg.MibIPforwardRow2{}
-	row.Init()
-	row.InterfaceLUID = luid
-	row.Metric = metric
-	nextHop4 := row.NextHop
-	nextHop6 := row.NextHop
-	if gateway4.IsValid() {
-		nextHop4.SetAddr(gateway4)
+func (t *NativeTun) retrySkippedRoutes() {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if len(t.skippedRoutes) == 0 {
+		return
 	}
-	if gateway6.IsValid() {
-		nextHop6.SetAddr(gateway6)
+	luid := winipcfg.LUID(t.adapter.LUID())
+	foreignRoutes, err := routesOfOtherInterfaces(luid)
+	if err == nil {
+		if common.All(t.skippedRoutes, func(destination netip.Prefix) bool {
+			return foreignRoutes[destination]
+		}) {
+			return
+		}
+		err = t.setRoutes(luid)
 	}
-	for _, destination := range destinations {
-		err := row.DestinationPrefix.SetPrefix(destination)
+	if err != nil && t.options.Logger != nil {
+		t.options.Logger.Error(E.Cause(err, "retry skipped routes"))
+	}
+}
+
+func (t *NativeTun) setRoutes(luid winipcfg.LUID) error {
+	var routes []winipcfg.RouteData
+	if t.options.AutoRoute {
+		routeRanges, err := t.options.BuildAutoRouteRanges(false)
 		if err != nil {
 			return err
 		}
-		if destination.Addr().Is4() {
-			row.NextHop = nextHop4
-		} else {
-			row.NextHop = nextHop6
+		t.interfaceAccess.Lock()
+		t.routeFamilies = routeFamilies(routeRanges)
+		t.interfaceAccess.Unlock()
+		t.enforceInterfaceOptions(luid)
+		gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
+		routes = common.Map(routeRanges, func(destination netip.Prefix) winipcfg.RouteData {
+			gateway := gateway4
+			if destination.Addr().Is6() {
+				gateway = gateway6
+			}
+			return winipcfg.RouteData{Destination: destination, NextHop: gateway}
+		})
+	}
+	interfaceRanges, err := t.options.BuildInterfaceRouteRanges()
+	if err != nil {
+		return err
+	}
+	for _, destination := range interfaceRanges {
+		gateway := t.options.Inet4Gateway
+		if destination.Addr().Is6() {
+			gateway = t.options.Inet6Gateway
 		}
-		err = row.Create()
+		if !gateway.IsValid() || destination.IsSingleIP() {
+			gateway = netip.IPv6Unspecified()
+			if destination.Addr().Is4() {
+				gateway = netip.IPv4Unspecified()
+			}
+		}
+		routes = append(routes, winipcfg.RouteData{Destination: destination, NextHop: gateway})
+	}
+	routes = common.Uniq(routes)
+	removed := difference(t.routes, routes)
+	added := difference(routes, t.routes)
+	for _, route := range removed {
+		err = luid.DeleteRoute(route.Destination, route.NextHop)
 		if err != nil {
-			return err
+			return E.Cause(err, "delete route ", route.Destination)
 		}
 	}
-	return nil
+	t.routes = difference(t.routes, removed)
+	var (
+		foreignRoutes map[netip.Prefix]bool
+		skipped       []netip.Prefix
+	)
+	for _, route := range added {
+		if !t.options.AutoRoute {
+			if foreignRoutes == nil {
+				foreignRoutes, err = routesOfOtherInterfaces(luid)
+				if err != nil {
+					return err
+				}
+			}
+			if foreignRoutes[route.Destination] {
+				if t.options.Logger != nil && !slices.Contains(t.skippedRoutes, route.Destination) {
+					t.options.Logger.Warn("skip route ", route.Destination, ": already routed by another interface")
+				}
+				skipped = append(skipped, route.Destination)
+				continue
+			}
+		}
+		err = luid.AddRoute(route.Destination, route.NextHop, route.Metric)
+		if err != nil {
+			return E.Cause(err, "add route ", route.Destination)
+		}
+		t.routes = append(t.routes, route)
+	}
+	t.skippedRoutes = skipped
+	if !t.options.AutoRoute && len(removed)+len(added) == 0 {
+		return nil
+	}
+	return windnsapi.FlushResolverCache()
+}
+
+func routesOfOtherInterfaces(luid winipcfg.LUID) (map[netip.Prefix]bool, error) {
+	table, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
+	if err != nil {
+		return nil, E.Cause(err, "get route table")
+	}
+	routes := make(map[netip.Prefix]bool)
+	for _, row := range table {
+		if row.InterfaceLUID != luid {
+			routes[row.DestinationPrefix.Prefix()] = true
+		}
+	}
+	return routes, nil
 }
 
 func generateGUIDByDeviceName(name string) *windows.GUID {

@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -132,11 +131,11 @@ func TestGoKernelReceiveWindowUpdateLoss(t *testing.T) {
 			traffic.setFilter(server, nil)
 			server.SetReadDeadline(time.Now().Add(4 * time.Second))
 			_, err = io.ReadFull(server, data[available:])
-			if err != nil {
-				test.Fatal("recover Go receive window:", err)
+			if err == nil {
+				err = kernelCheckPayload(server, data, payload)
 			}
-			if !bytes.Equal(data, payload) {
-				test.Fatal("receive window recovery corrupted the stream")
+			if err != nil {
+				test.Fatal("receive window recovery:", err)
 			}
 			_, err = server.Read(data[:1])
 			if err != io.EOF {
@@ -156,16 +155,19 @@ func TestGoKernelSACKReneging(t *testing.T) {
 			test.Parallel()
 			fixture, traffic := newKernelTCPFixture(test, kernelStackConfig{mtu: 1500}, kernelTCPConfig{})
 			client, server := fixture.pair(test, ipv6)
-			traffic.setFilter(server, func(event kernelTCPEvent) kernelTCPAction {
-				return kernelTCPAction{drop: event.outgoing && event.sequence == 1 && event.end > event.sequence}
-			})
 			mss := int(server.effectiveMSS.Load())
 			payload := kernelPayload(8*mss, 137)
+			retained := goSackBlock{start: uint64(mss + 1), end: uint64(len(payload) + 1)}
+			traffic.setFilter(server, func(event kernelTCPEvent) kernelTCPAction {
+				if !event.outgoing {
+					return kernelTCPAction{drop: len(event.sacks) > 0 && !slices.Contains(event.sacks, retained)}
+				}
+				return kernelTCPAction{drop: event.sequence == 1 && event.end > event.sequence}
+			})
 			_, err := server.Write(payload)
 			if err != nil {
 				test.Fatal(err)
 			}
-			retained := goSackBlock{start: uint64(mss + 1), end: uint64(len(payload) + 1)}
 			traffic.await(test, server, "kernel SACK of queued out-of-order data", func(flow kernelTCPFlow) bool {
 				return slices.ContainsFunc(flow.events, func(event kernelTCPEvent) bool {
 					return !event.outgoing && slices.Contains(event.sacks, retained)
@@ -188,7 +190,10 @@ func TestGoKernelSACKReneging(t *testing.T) {
 			client.SetReadDeadline(time.Now().Add(4 * time.Second))
 			data := make([]byte, len(payload))
 			n, err := io.ReadFull(client, data)
-			if err != nil || !bytes.Equal(data, payload) {
+			if err == nil {
+				err = kernelCheckPayload(client, data, payload)
+			}
+			if err != nil {
 				test.Fatalf("SACK reneging: received=%d/%d: %v", n, len(payload), err)
 			}
 			err = server.CloseWrite()
@@ -254,7 +259,10 @@ func TestGoKernelZeroWindowHalfClose(t *testing.T) {
 			}
 			data := make([]byte, len(payload))
 			_, err = io.ReadFull(client, data)
-			if err != nil || !bytes.Equal(data, payload) {
+			if err == nil {
+				err = kernelCheckPayload(client, data, payload)
+			}
+			if err != nil {
 				test.Fatalf("half-close data: %v", err)
 			}
 			traffic.await(test, server, "drop FIN acknowledgement at a closed receive window", func(flow kernelTCPFlow) bool {
@@ -364,7 +372,10 @@ func TestGoKernelWindowLimitedRecovery(t *testing.T) {
 				completed <- kernelIOResult{n: n + accepted, err: writeErr}
 			}()
 			data, err := io.ReadAll(client)
-			if err != nil || !bytes.Equal(data, payload) {
+			if err == nil {
+				err = kernelCheckPayload(client, data, payload)
+			}
+			if err != nil {
 				test.Fatalf("window-limited recovery: received=%d/%d accepted=%d: %v", len(data), len(payload), accepted, err)
 			}
 			select {
@@ -433,11 +444,11 @@ func TestGoKernelZeroWindow(t *testing.T) {
 			traffic.setFilter(server, nil)
 			client.SetReadDeadline(time.Now().Add(4 * time.Second))
 			_, err = io.ReadFull(client, data[unacked-1:])
-			if err != nil {
-				test.Fatal("recover lost window update:", err)
+			if err == nil {
+				err = kernelCheckPayload(client, data, payload)
 			}
-			if !bytes.Equal(data, payload) {
-				test.Fatal("zero-window recovery corrupted the stream")
+			if err != nil {
+				test.Fatal("zero-window recovery:", err)
 			}
 		})
 	}

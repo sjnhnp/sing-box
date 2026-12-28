@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -24,13 +24,13 @@ func dialKernel(t *testing.T, fixture *kernelStackFixture, ipv6 bool) (*GoConn, 
 	listener, address := kernelListen(t, fixture, ipv6)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := fixture.stack.DialTCP(ctx, fixture.kernelAddress(ipv6).Next(), address)
+	conn, err := fixture.dialTCP(t, ctx, fixture.kernelAddress(ipv6).Next(), address)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	return conn, kernelAcceptTCP(t, listener)
+	return conn, kernelAcceptTCP(t, fixture, listener)
 }
 
 func openConnection(t *testing.T, fixture *kernelStackFixture, ipv6 bool, dialed bool) (*GoConn, *net.TCPConn, uint16) {
@@ -132,7 +132,7 @@ func TestGoConnKeepalive(t *testing.T) {
 	fixture := newKernelStackFixture(t, kernelStackConfig{mtu: 1500, memoryLink: true})
 	t.Run("vanished", func(scenario *testing.T) {
 		connectionCases(scenario, fixture, func(test *testing.T, conn *GoConn, kernel *net.TCPConn, port uint16) {
-			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 500 * time.Millisecond, Interval: 500 * time.Millisecond, Count: 2})
+			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 50 * time.Millisecond, Interval: 50 * time.Millisecond, Count: 2})
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -166,8 +166,12 @@ func TestGoConnKeepalive(t *testing.T) {
 	})
 	t.Run("answered", func(scenario *testing.T) {
 		connectionCases(scenario, fixture, func(test *testing.T, conn *GoConn, kernel *net.TCPConn, port uint16) {
-			// Avoid Linux's default 500 ms duplicate-ACK rate limit.
-			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: time.Second, Interval: time.Second, Count: 2})
+			interval := 50 * time.Millisecond
+			if runtime.GOOS == "linux" {
+				// Avoid Linux's default 500 ms duplicate-ACK rate limit.
+				interval = 550 * time.Millisecond
+			}
+			err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: interval, Interval: interval, Count: 2})
 			if err != nil {
 				test.Fatal(err)
 			}
@@ -213,14 +217,21 @@ func TestGoConnNoDelay(t *testing.T) {
 				recorder := recordWire(test, fixture, port)
 				fixture.bridge.pauseInbound(true)
 				defer fixture.bridge.pauseInbound(false)
+				received := make([]byte, 6)
+				read := 0
 				for _, letter := range []byte("abcdef") {
 					_, err = conn.Write([]byte{letter})
 					if err != nil {
 						test.Fatal(err)
 					}
-					time.Sleep(20 * time.Millisecond)
+					if noDelay || read == 0 {
+						_, err = io.ReadFull(kernel, received[read:read+1])
+						if err != nil {
+							test.Fatal(err)
+						}
+						read++
+					}
 				}
-				time.Sleep(100 * time.Millisecond)
 				dataSegments := make(map[uint32]bool)
 				for _, segment := range recorder.take() {
 					if segment.outbound && segment.payload > 0 {
@@ -234,8 +245,7 @@ func TestGoConnNoDelay(t *testing.T) {
 					test.Fatalf("sent %d data segments while the first byte was unacknowledged", len(dataSegments))
 				}
 				fixture.bridge.pauseInbound(false)
-				received := make([]byte, 6)
-				_, err = io.ReadFull(kernel, received)
+				_, err = io.ReadFull(kernel, received[read:])
 				if err != nil {
 					test.Fatal(err)
 				}
@@ -406,6 +416,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 				test.Fatal(err)
 			}
 			defer peer.Close()
+			fixture.diagnostics.registerConn(test, socket, peer)
+			test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 			peer.SetDeadline(time.Now().Add(3 * time.Second))
 			target := socket.LocalAddr().(*net.UDPAddr).AddrPort()
 			for index := range 64 {
@@ -426,8 +438,9 @@ func TestGoUDPReadBuffer(t *testing.T) {
 					}
 					break
 				}
-				if !bytes.Equal(storage[:n], kernelPayload(1000, uint32(received+1))) {
-					test.Fatalf("datagram %d out of order or corrupted", received)
+				expected := kernelPayload(1000, uint32(received+1))
+				if err = kernelCheckPayload(socket, storage[:n], expected); err != nil {
+					test.Fatalf("datagram %d out of order or corrupted: %v", received, err)
 				}
 				received++
 			}
@@ -444,8 +457,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 			if err != nil {
 				test.Fatal("after draining the queue:", err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("datagram after draining carried %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(socket, storage[:n], payload); err != nil {
+				test.Fatalf("datagram after draining carried %d bytes with corrupted payload: %v", n, err)
 			}
 			_, err = socket.WriteToUDPAddrPort(storage[:n], source)
 			if err != nil {
@@ -455,8 +468,8 @@ func TestGoUDPReadBuffer(t *testing.T) {
 			if err != nil {
 				test.Fatal(err)
 			}
-			if !bytes.Equal(storage[:n], payload) {
-				test.Fatalf("reply carried %d bytes with corrupted payload", n)
+			if err = kernelCheckPayload(peer, storage[:n], payload); err != nil {
+				test.Fatalf("reply carried %d bytes with corrupted payload: %v", n, err)
 			}
 		})
 	}

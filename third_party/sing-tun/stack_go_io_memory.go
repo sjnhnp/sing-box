@@ -1,28 +1,25 @@
 package tun
 
 import (
+	"net/netip"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
-	E "github.com/sagernet/sing/common/exceptions"
 	N "github.com/sagernet/sing/common/network"
 )
 
 type goMemoryIO struct {
-	stack *Go
-	tun   *MemoryTun
+	goLinkIO
+	tun *MemoryTun
 	goMemoryPoller
-	handed               []*buf.Buffer
-	blocked              map[*OutboundQueue]*goBlockedWriters
-	writableSpare        []*OutboundQueue
-	closeSignal          chan struct{}
-	advertiser           sync.WaitGroup
-	epoch                time.Time
-	solicitationDeadline atomic.Int64
+	handed        []*buf.Buffer
+	blocked       map[*OutboundQueue]*goBlockedWriters
+	writableSpare []*OutboundQueue
+	closeSignal   chan struct{}
+	advertiser    sync.WaitGroup
 }
 
 func (o *goMemoryIO) start() error {
@@ -31,6 +28,8 @@ func (o *goMemoryIO) start() error {
 		return err
 	}
 	o.epoch = time.Now()
+	o.link = &o.tun.goLink
+	o.writer = o
 	o.tun.platformIO.Store(o)
 	o.tun.attached.Store(true)
 	o.closeSignal = make(chan struct{})
@@ -70,8 +69,6 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 	if o.tun.closed.Load() {
 		return 0, false, os.ErrClosed
 	}
-	o.tun.inboundHeadroom.Store(int32(options.FrontHeadroom))
-	o.tun.inboundRearSpace.Store(int32(options.RearHeadroom))
 	o.tun.inboundAccess.Lock()
 	popped := 0
 	for popped < len(frames) && !o.tun.inbound.empty() {
@@ -94,7 +91,6 @@ func (o *goMemoryIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int
 		}
 		if options.NeedHeadroom() {
 			buffer = options.Copy(buffer)
-			options.PostReturn(buffer)
 		}
 		o.handed = append(o.handed, buffer)
 		frames[count] = goFrame{buffer: buffer, meta: meta}
@@ -108,14 +104,6 @@ func (o *goMemoryIO) releaseReadBuffers() {
 	buf.ReleaseMulti(o.handed)
 	o.handed = o.handed[:0]
 }
-
-type goOutboundClass uint8
-
-const (
-	goOutboundControl goOutboundClass = iota
-	goOutboundDatagram
-	goOutboundData
-)
 
 func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goOutboundClass, owner *GoConn, segmentEnd uint64) error {
 	if o.tun.closed.Load() || !o.tun.attached.Load() {
@@ -138,41 +126,18 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 			return errGoFrameDropped
 		}
 	}
-	queue := o.tun.outbound
-	if o.tun.route != nil {
-		routed := o.tun.route(packet)
-		if routed != nil {
-			queue = routed
-		}
-	}
+	queue := o.tun.outboundQueue(packet, netip.Addr{})
 	if owner != nil {
 		owner.outboundQueue.Store(queue)
 	}
 	offload := o.tun.offload.Load()
-	segmentation := memoryTunOffloadTCPSegmentation
-	if meta.gsoType == goUDPGSOType {
-		segmentation = memoryTunOffloadUDPSegmentation
+	fragments, ok := o.tun.segment(queue.mtu(), packet, &meta, offload)
+	if !ok {
+		frame.Release()
+		return errGoFrameDropped
 	}
-	var fragments [][]byte
-	mtu := o.tun.MTU()
-	switch {
-	case meta.gsoType == goGSONone && length > mtu:
-		meta.completeChecksum(packet)
-		var fragmentsBuilt bool
-		fragments, fragmentsBuilt = goFragmentPacket(&o.stack.fragmentIdentification, packet, mtu)
-		if !fragmentsBuilt {
-			frame.Release()
-			return errGoFrameDropped
-		}
-	case meta.gsoType != goGSONone && offload&segmentation == 0:
-		var segmented bool
-		fragments, segmented = goSegmentPacket(packet, meta)
-		if !segmented {
-			frame.Release()
-			return errGoFrameDropped
-		}
-	default:
-		if offload&memoryTunOffloadChecksum == 0 {
+	if fragments == nil {
+		if offload&goLinkOffloadChecksum == 0 {
 			meta.completeChecksum(packet)
 		}
 		o.tun.encodeLinkHeader(frame.Bytes(), meta)
@@ -180,41 +145,25 @@ func (o *goMemoryIO) enqueue(segments [][]byte, meta ForwardFrameMeta, class goO
 	return queue.enqueue(frame, fragments, class, owner, segmentEnd)
 }
 
-func goSegmentPacket(packet []byte, meta ForwardFrameMeta) ([][]byte, bool) {
-	headerLength := int(meta.segmentHeaderLength(packet))
-	count := max((len(packet)-headerLength+int(meta.gsoSize)-1)/int(meta.gsoSize), 1)
-	if count > goGSOMaxSegments {
-		return nil, false
+func (o *goMemoryIO) loopRouterAdvertisement() {
+	o.advertiseRouter(netip.IPv6LinkLocalAllNodes())
+	ticker := time.NewTicker(goNDPRouterAdvertisementInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			o.advertiseRouter(netip.IPv6LinkLocalAllNodes())
+		case <-o.closeSignal:
+			return
+		case <-o.tun.outbound.closeSignal:
+			return
+		}
 	}
-	options := GSOOptions{
-		GSOType:    GSOUDPL4,
-		HdrLen:     uint16(headerLength),
-		CsumStart:  meta.checksumStart,
-		CsumOffset: meta.checksumOffset,
-		GSOSize:    meta.gsoSize,
-		NeedsCsum:  meta.needsChecksum,
-	}
-	switch meta.gsoType {
-	case goGSOTypeIPv4:
-		options.GSOType = GSOTCPv4
-	case goGSOTypeIPv6:
-		options.GSOType = GSOTCPv6
-	}
-	segmentLength := headerLength + int(meta.gsoSize)
-	storage := make([]byte, count*segmentLength)
-	segments := make([][]byte, count)
-	for index := range segments {
-		segments[index] = storage[index*segmentLength : (index+1)*segmentLength]
-	}
-	sizes := make([]int, count)
-	count, err := GSOSplit(packet, options, 0, segments, sizes, 0)
-	if err != nil {
-		return nil, false
-	}
-	for index := range count {
-		segments[index] = segments[index][:sizes[index]]
-	}
-	return segments[:count], true
+}
+
+func (o *goMemoryIO) writeARPFrame(frame *buf.Buffer, target netip.Addr) error {
+	packet := frame.From(o.tun.linkHeaderLength)
+	return o.tun.outboundQueue(packet, target).enqueue(frame, nil, goOutboundControl, nil, 0)
 }
 
 func (o *goMemoryIO) writeFrame(frame [][]byte, meta ForwardFrameMeta) error {
@@ -236,28 +185,10 @@ func (o *goMemoryIO) writeData(frame [][]byte, meta ForwardFrameMeta, owner *GoC
 }
 
 func (o *goMemoryIO) writePacketBatch(frames []goUDPFrame) error {
-	udpSegmentation := o.tun.offload.Load()&memoryTunOffloadUDPSegmentation != 0
-	var writeErr error
-	var segments [goPacketBatchSize + 1][]byte
-	for index := 0; index < len(frames); {
-		frame := &frames[index]
-		end := index + 1
-		meta := frame.meta
-		if udpSegmentation && frame.meta.needsChecksum {
-			var payloadLength int
-			end, payloadLength = goUDPSegmentRun(frames, index)
-			if end-index > 1 {
-				meta = frame.coalesce(payloadLength)
-			}
-		}
-		segments[0] = frame.header[:frame.length]
-		for packetIndex := index; packetIndex < end; packetIndex++ {
-			segments[packetIndex-index+1] = frames[packetIndex].payload
-		}
-		writeErr = E.Errors(writeErr, o.enqueue(segments[:end-index+1], meta, goOutboundDatagram, nil, 0))
-		index = end
-	}
-	return writeErr
+	udpSegmentation := o.tun.offload.Load()&goLinkOffloadUDPSegmentation != 0
+	return goWriteUDPBatch(frames, udpSegmentation, func(segments [][]byte, meta ForwardFrameMeta) error {
+		return o.enqueue(segments, meta, goOutboundDatagram, nil, 0)
+	})
 }
 
 func (o *goMemoryIO) transmitBacklogBelowBatch(conn *GoConn) bool {
@@ -271,20 +202,8 @@ func (o *goMemoryIO) transmitBacklogBelowBatch(conn *GoConn) bool {
 func (o *goMemoryIO) flush() {
 }
 
-func (o *goMemoryIO) mtu() int {
-	return o.tun.MTU()
-}
-
-func (o *goMemoryIO) transmitPrefix() int {
-	return 0
-}
-
-func (o *goMemoryIO) transmitChecksumOffload() bool {
-	return o.tun.offload.Load()&memoryTunOffloadChecksum != 0
-}
-
-func (o *goMemoryIO) transmitSegmentOffload() bool {
-	return o.tun.offload.Load()&memoryTunOffloadTCPSegmentation != 0
+func (o *goMemoryIO) pathMTU(destination netip.Addr) int {
+	return int(o.tun.PathMTU(destination))
 }
 
 func (o *goMemoryIO) armTransmitWritable(conn *GoConn) (*goBlockedWriters, error) {

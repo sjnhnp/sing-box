@@ -108,6 +108,7 @@ func buildExcludedRanges(includeRanges []ranges.Range[uint32], excludeRanges []r
 const autoRouteUseSubRanges = runtime.GOOS == "darwin"
 
 func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Prefix, error) {
+	o = o.autoRouteOptions()
 	var routeRanges []netip.Prefix
 	if len(o.Inet4Address) > 0 {
 		var inet4Ranges []netip.Prefix
@@ -136,6 +137,9 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				inet4Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0)}
 			}
 		} else if runtime.GOOS == "darwin" {
+			if o.InterfaceScope {
+				inet4Ranges = append(inet4Ranges, netip.PrefixFrom(netip.IPv4Unspecified(), 0))
+			}
 			for _, address := range o.Inet4Address {
 				if address.Bits() < 32 {
 					inet4Ranges = append(inet4Ranges, address.Masked())
@@ -186,6 +190,9 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 				inet6Ranges = []netip.Prefix{netip.PrefixFrom(netip.IPv6Unspecified(), 0)}
 			}
 		} else if runtime.GOOS == "darwin" {
+			if o.InterfaceScope {
+				inet6Ranges = append(inet6Ranges, netip.PrefixFrom(netip.IPv6Unspecified(), 0))
+			}
 			for _, address := range o.Inet6Address {
 				if address.Bits() < 128 {
 					inet6Ranges = append(inet6Ranges, address.Masked())
@@ -210,4 +217,29 @@ func (o *Options) BuildAutoRouteRanges(underNetworkExtension bool) ([]netip.Pref
 		}
 	}
 	return routeRanges, nil
+}
+
+func (o *Options) BuildInterfaceRouteRanges() ([]netip.Prefix, error) {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return nil, nil
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.InterfaceScope = false
+	return options.BuildAutoRouteRanges(false)
+}
+
+func (o *Options) autoRouteOptions() *Options {
+	if !o.InterfaceRoute || o.AutoRoute {
+		return o
+	}
+	options := *o
+	options.InterfaceRoute = false
+	options.Inet4RouteAddress = nil
+	options.Inet6RouteAddress = nil
+	options.Inet4RouteExcludeAddress = nil
+	options.Inet6RouteExcludeAddress = nil
+	options.Inet4Gateway = netip.Addr{}
+	options.Inet6Gateway = netip.Addr{}
+	return &options
 }

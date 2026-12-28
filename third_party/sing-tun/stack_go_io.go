@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"net/netip"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
@@ -26,11 +27,13 @@ type goSocketEvent struct {
 	token    uint32
 	readable bool
 	writable bool
+	hangup   bool
 }
 
 const (
 	goInterestRead uint8 = 1 << iota
 	goInterestWrite
+	goInterestHangup
 )
 
 var errGoQueueUnavailable = E.New("go: tun queue unavailable")
@@ -52,6 +55,7 @@ type goPlatformIO interface {
 	releaseReadBuffers()
 	flush()
 	mtu() int
+	pathMTU(destination netip.Addr) int
 	supportsSockets() bool
 	transmitPrefix() int
 	transmitChecksumOffload() bool
@@ -62,8 +66,28 @@ type goPlatformIO interface {
 	close() error
 }
 
+func (s *Go) writeDeviceDatagram(platformIO goPlatformIO, packet []byte, meta ForwardFrameMeta) error {
+	if len(packet) <= s.mtu {
+		return platformIO.writePacket(packet, meta)
+	}
+	meta.completeChecksum(packet)
+	fragments, ok := goFragmentPacket(&s.fragmentIdentification, packet, s.mtu)
+	if !ok {
+		return errGoFrameDropped
+	}
+	var writeErr error
+	for _, fragment := range fragments {
+		writeErr = E.Errors(writeErr, goIgnoreDropped(platformIO.writePacket(fragment, ForwardFrameMeta{})))
+	}
+	return writeErr
+}
+
 type goWriteback struct {
 	platformIO goPlatformIO
+}
+
+func (w *goWriteback) PathMTU(destination netip.Addr) uint32 {
+	return uint32(w.platformIO.pathMTU(destination))
 }
 
 func (w *goWriteback) ReturnHeadroom() int {
@@ -74,7 +98,7 @@ func (w *goWriteback) WriteReturnPackets(packets [][]byte) error {
 	prefix := w.platformIO.transmitPrefix()
 	var writeErr error
 	for _, packet := range packets {
-		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeDatagram(packet[prefix:], ForwardFrameMeta{})))
+		writeErr = E.Errors(writeErr, goIgnoreDropped(w.platformIO.writeDatagram(packet[prefix:], ForwardFrameMeta{forwarded: true})))
 	}
 	return writeErr
 }

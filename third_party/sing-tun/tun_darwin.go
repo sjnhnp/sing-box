@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -17,6 +18,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/shell"
+	"github.com/sagernet/sing/common/x/list"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -37,12 +39,16 @@ type NativeTun struct {
 	msgHdrsOutput       []rawfile.MsgHdrX
 	buffers             []*buf.Buffer
 	stopFd              stopfd.StopFD
+	readAccess          sync.Mutex
 	readPoller          *rawfile.Poller
 	writeAccess         sync.Mutex
+	closed              bool
 	options             Options
-	inet4Address        [4]byte
-	inet6Address        [16]byte
 	routes              []darwinRoute
+	skippedRoutes       []netip.Prefix
+	unmatchedRoutes     []netip.Prefix
+	routeAccess         sync.Mutex
+	networkCallback     *list.Element[NetworkUpdateCallback]
 	sendMsgX            bool
 }
 
@@ -50,6 +56,7 @@ type darwinRoute struct {
 	destination    netip.Prefix
 	gateway        netip.Addr
 	interfaceIndex int
+	scoped         bool
 }
 
 type iovecBuffer struct {
@@ -96,8 +103,12 @@ func (b *iovecBuffer) nextIovecsOutput(buffer *buf.Buffer) []unix.Iovec {
 }
 
 func (t *NativeTun) Name() (string, error) {
+	return utunName(t.tunFd)
+}
+
+func utunName(fd int) (string, error) {
 	return unix.GetsockoptString(
-		int(t.tunFile.Fd()),
+		fd,
 		2, /* #define SYSPROTO_CONTROL 2 */
 		2, /* #define UTUN_OPT_IFNAME 2 */
 	)
@@ -108,17 +119,20 @@ func New(options Options) (Tun, error) {
 	batchSize := ((512 * 1024) / int(options.MTU)) + 1
 	if options.FileDescriptor == 0 {
 		ifIndex := -1
-		_, err := fmt.Sscanf(options.Name, "utun%d", &ifIndex)
-		if err != nil {
-			return nil, E.New("bad tun name: ", options.Name)
+		if options.Name != "" {
+			_, err := fmt.Sscanf(options.Name, "utun%d", &ifIndex)
+			if err != nil {
+				return nil, E.New("bad tun name: ", options.Name)
+			}
 		}
 
+		var err error
 		tunFd, err = unix.Socket(unix.AF_SYSTEM, unix.SOCK_DGRAM, 2)
 		if err != nil {
 			return nil, err
 		}
 
-		err = create(tunFd, ifIndex, options.Name, options)
+		options.Name, err = create(tunFd, ifIndex, options)
 		if err != nil {
 			unix.Close(tunFd)
 			return nil, err
@@ -152,12 +166,6 @@ func New(options Options) (Tun, error) {
 		nativeTun.iovecs[i] = newIovecBuffer(int(options.MTU))
 		nativeTun.iovecsOutput[i] = newIovecBuffer(int(options.MTU))
 	}
-	if len(options.Inet4Address) > 0 {
-		nativeTun.inet4Address = options.Inet4Address[0].Addr().As4()
-	}
-	if len(options.Inet6Address) > 0 {
-		nativeTun.inet6Address = options.Inet6Address[0].Addr().As16()
-	}
 	return nativeTun, nil
 }
 
@@ -166,29 +174,37 @@ func (t *NativeTun) Start() error {
 		return nil
 	}
 	t.options.InterfaceMonitor.RegisterMyInterface(t.options.Name)
-	return t.setRoutes()
+	err := t.updateRoutes()
+	if err != nil {
+		return err
+	}
+	if t.options.NetworkMonitor != nil {
+		t.networkCallback = t.options.NetworkMonitor.RegisterCallback(t.retrySkippedRoutes)
+	}
+	return nil
 }
 
 func (t *NativeTun) Close() error {
-	if t.options.EXP_ExternalConfiguration {
-		t.stopFd.Stop()
-		err := t.tunFile.Close()
-		t.closePollers()
-		t.stopFd.Close()
-		return err
+	if t.networkCallback != nil {
+		t.options.NetworkMonitor.UnregisterCallback(t.networkCallback)
 	}
-	defer flushDNSCache()
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	t.skippedRoutes = nil
 	t.stopFd.Stop()
-	err := E.Errors(t.unsetRoutes(), t.tunFile.Close())
-	t.closePollers()
+	t.readAccess.Lock()
+	defer t.readAccess.Unlock()
+	t.writeAccess.Lock()
+	defer t.writeAccess.Unlock()
+	t.closed = true
+	var err error
+	if !t.options.EXP_ExternalConfiguration {
+		defer flushDNSCache()
+		err = removeDarwinRoutes(t.routes)
+	}
+	err = E.Errors(err, t.tunFile.Close(), t.readPoller.Close())
 	t.stopFd.Close()
 	return err
-}
-
-func (t *NativeTun) closePollers() {
-	if t.readPoller != nil {
-		_ = t.readPoller.Close()
-	}
 }
 
 func (t *NativeTun) Read(p []byte) (n int, err error) {
@@ -214,6 +230,7 @@ func init() {
 const utunControlName = "com.apple.net.utun_control"
 
 const (
+	SIOCDIFADDR_IN6       = 2166384921 // netinet6/in6_var.h
 	SIOCAIFADDR_IN6       = 2155899162 // netinet6/in6_var.h
 	IN6_IFF_NODAD         = 0x0020     // netinet6/in6_var.h
 	IN6_IFF_SECURED       = 0x0400     // netinet6/in6_var.h
@@ -243,114 +260,101 @@ type addrLifetime6 struct {
 	Pltime    uint32
 }
 
-func create(tunFd int, ifIndex int, name string, options Options) error {
+type ifReq6 struct {
+	Name [unix.IFNAMSIZ]byte
+	Addr unix.RawSockaddrInet6
+	_    [288 - unix.IFNAMSIZ - unix.SizeofSockaddrInet6]byte
+}
+
+func create(tunFd int, ifIndex int, options Options) (string, error) {
 	ctlInfo := &unix.CtlInfo{}
 	copy(ctlInfo.Name[:], utunControlName)
 	err := unix.IoctlCtlInfo(tunFd, ctlInfo)
 	if err != nil {
-		return os.NewSyscallError("IoctlCtlInfo", err)
+		return "", os.NewSyscallError("IoctlCtlInfo", err)
 	}
-
 	err = unix.Connect(tunFd, &unix.SockaddrCtl{
 		ID:   ctlInfo.Id,
-		Unit: uint32(ifIndex) + 1,
+		Unit: uint32(ifIndex + 1),
 	})
 	if err != nil {
-		return os.NewSyscallError("Connect", err)
+		return "", os.NewSyscallError("Connect", err)
 	}
-
+	options.Name, err = utunName(tunFd)
+	if err != nil {
+		return "", err
+	}
 	err = useSocket(unix.AF_INET, unix.SOCK_DGRAM, 0, func(socketFd int) error {
 		var ifr unix.IfreqMTU
-		copy(ifr.Name[:], name)
+		copy(ifr.Name[:], options.Name)
 		ifr.MTU = int32(options.MTU)
 		return unix.IoctlSetIfreqMTU(socketFd, &ifr)
 	})
 	if err != nil {
-		return os.NewSyscallError("IoctlSetIfreqMTU", err)
+		return "", os.NewSyscallError("IoctlSetIfreqMTU", err)
 	}
-	if options.EXP_ExternalConfiguration {
-		return nil
+	if !options.EXP_ExternalConfiguration {
+		err = updateAddresses(&Options{}, &options)
 	}
-	if len(options.Inet4Address) > 0 {
-		for _, address := range options.Inet4Address {
-			ifReq := ifAliasReq{
-				Addr: unix.RawSockaddrInet4{
-					Len:    unix.SizeofSockaddrInet4,
-					Family: unix.AF_INET,
-					Addr:   address.Addr().As4(),
-				},
-				Dstaddr: unix.RawSockaddrInet4{
-					Len:    unix.SizeofSockaddrInet4,
-					Family: unix.AF_INET,
-					Addr:   address.Addr().As4(),
-				},
-				Mask: unix.RawSockaddrInet4{
-					Len:    unix.SizeofSockaddrInet4,
-					Family: unix.AF_INET,
-					Addr:   netip.MustParseAddr(net.IP(net.CIDRMask(address.Bits(), 32)).String()).As4(),
-				},
-			}
-			copy(ifReq.Name[:], name)
-			err = useSocket(unix.AF_INET, unix.SOCK_DGRAM, 0, func(socketFd int) error {
-				if _, _, errno := unix.Syscall(
-					syscall.SYS_IOCTL,
-					uintptr(socketFd),
-					uintptr(unix.SIOCAIFADDR),
-					uintptr(unsafe.Pointer(&ifReq)),
-				); errno != 0 {
-					return os.NewSyscallError("SIOCAIFADDR", errno)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
+	return options.Name, err
+}
+
+func updateAddresses(previous, next *Options) error {
+	for _, address := range difference(previous.Inet4Address, next.Inet4Address) {
+		var request struct {
+			Name [unix.IFNAMSIZ]byte
+			Addr unix.RawSockaddrInet4
+		}
+		copy(request.Name[:], next.Name)
+		request.Addr = unix.RawSockaddrInet4{Len: unix.SizeofSockaddrInet4, Family: unix.AF_INET, Addr: address.Addr().As4()}
+		err := addressIoctl(unix.AF_INET, unix.SIOCDIFADDR, unsafe.Pointer(&request))
+		if err != nil {
+			return E.Cause(err, "remove address ", address)
 		}
 	}
-	if len(options.Inet6Address) > 0 {
-		for _, address := range options.Inet6Address {
-			ifReq6 := ifAliasReq6{
-				Addr: unix.RawSockaddrInet6{
-					Len:    unix.SizeofSockaddrInet6,
-					Family: unix.AF_INET6,
-					Addr:   address.Addr().As16(),
-				},
-				Mask: unix.RawSockaddrInet6{
-					Len:    unix.SizeofSockaddrInet6,
-					Family: unix.AF_INET6,
-					Addr:   netip.MustParseAddr(net.IP(net.CIDRMask(address.Bits(), 128)).String()).As16(),
-				},
-				Flags: IN6_IFF_NODAD | IN6_IFF_SECURED,
-				Lifetime: addrLifetime6{
-					Vltime: ND6_INFINITE_LIFETIME,
-					Pltime: ND6_INFINITE_LIFETIME,
-				},
-			}
-			if address.Bits() == 128 {
-				ifReq6.Dstaddr = unix.RawSockaddrInet6{
-					Len:    unix.SizeofSockaddrInet6,
-					Family: unix.AF_INET6,
-					Addr:   address.Addr().Next().As16(),
-				}
-			}
-			copy(ifReq6.Name[:], name)
-			err = useSocket(unix.AF_INET6, unix.SOCK_DGRAM, 0, func(socketFd int) error {
-				if _, _, errno := unix.Syscall(
-					syscall.SYS_IOCTL,
-					uintptr(socketFd),
-					uintptr(SIOCAIFADDR_IN6),
-					uintptr(unsafe.Pointer(&ifReq6)),
-				); errno != 0 {
-					return os.NewSyscallError("SIOCAIFADDR_IN6", errno)
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
+	for _, address := range difference(previous.Inet6Address, next.Inet6Address) {
+		var request ifReq6
+		copy(request.Name[:], next.Name)
+		request.Addr = unix.RawSockaddrInet6{Len: unix.SizeofSockaddrInet6, Family: unix.AF_INET6, Addr: address.Addr().As16()}
+		err := addressIoctl(unix.AF_INET6, SIOCDIFADDR_IN6, unsafe.Pointer(&request))
+		if err != nil {
+			return E.Cause(err, "remove address ", address)
+		}
+	}
+	for _, address := range difference(next.Inet4Address, previous.Inet4Address) {
+		var request ifAliasReq
+		copy(request.Name[:], next.Name)
+		request.Addr = unix.RawSockaddrInet4{Len: unix.SizeofSockaddrInet4, Family: unix.AF_INET, Addr: address.Addr().As4()}
+		request.Dstaddr = request.Addr
+		request.Mask = unix.RawSockaddrInet4{Len: unix.SizeofSockaddrInet4, Family: unix.AF_INET, Addr: [4]byte(net.CIDRMask(address.Bits(), 32))}
+		err := addressIoctl(unix.AF_INET, unix.SIOCAIFADDR, unsafe.Pointer(&request))
+		if err != nil {
+			return E.Cause(err, "add address ", address)
+		}
+	}
+	for _, address := range difference(next.Inet6Address, previous.Inet6Address) {
+		var request ifAliasReq6
+		copy(request.Name[:], next.Name)
+		request.Addr = unix.RawSockaddrInet6{Len: unix.SizeofSockaddrInet6, Family: unix.AF_INET6, Addr: address.Addr().As16()}
+		request.Mask = unix.RawSockaddrInet6{Len: unix.SizeofSockaddrInet6, Family: unix.AF_INET6, Addr: [16]byte(net.CIDRMask(address.Bits(), 128))}
+		request.Flags = IN6_IFF_NODAD | IN6_IFF_SECURED
+		request.Lifetime = addrLifetime6{Vltime: ND6_INFINITE_LIFETIME, Pltime: ND6_INFINITE_LIFETIME}
+		err := addressIoctl(unix.AF_INET6, SIOCAIFADDR_IN6, unsafe.Pointer(&request))
+		if err != nil {
+			return E.Cause(err, "add address ", address)
 		}
 	}
 	return nil
+}
+
+func addressIoctl(family int, command uintptr, request unsafe.Pointer) error {
+	return useSocket(family, unix.SOCK_DGRAM, 0, func(socketFd int) error {
+		_, _, errno := unix.Syscall(syscall.SYS_IOCTL, uintptr(socketFd), command, uintptr(request))
+		if errno != 0 {
+			return os.NewSyscallError("ioctl", errno)
+		}
+		return nil
+	})
 }
 
 const (
@@ -424,6 +428,11 @@ func (t *NativeTun) enableMaxPendingPackets() error {
 }
 
 func (t *NativeTun) BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffer, error) {
+	t.readAccess.Lock()
+	defer t.readAccess.Unlock()
+	if t.closed {
+		return nil, os.ErrClosed
+	}
 	for i := 0; i < t.batchSize; i++ {
 		iovecs := t.iovecs[i].nextIovecs(frontHeadroom, rearHeadroom)
 		// Cannot clear only the length field. Older versions of the darwin kernel will check whether other data is empty.
@@ -461,6 +470,9 @@ func (t *NativeTun) BatchRead(frontHeadroom int, rearHeadroom int) ([]*buf.Buffe
 func (t *NativeTun) BatchWrite(buffers []*buf.Buffer) error {
 	t.writeAccess.Lock()
 	defer t.writeAccess.Unlock()
+	if t.closed {
+		return os.ErrClosed
+	}
 	for len(buffers) > 0 {
 		chunk := buffers
 		if len(chunk) > t.batchSize {
@@ -509,19 +521,84 @@ func (t *NativeTun) TXChecksumOffload() bool {
 	return false
 }
 
-func (t *NativeTun) UpdateRouteOptions(tunOptions Options) error {
-	err := t.unsetRoutes()
-	t.options = tunOptions
+func (t *NativeTun) UpdateOptions(tunOptions Options) error {
+	if t.options.FileDescriptor != 0 || t.options.EXP_ExternalConfiguration {
+		return nil
+	}
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	err := updateAddresses(&t.options, &tunOptions)
 	if err != nil {
 		return err
 	}
-	if t.options.EXP_ExternalConfiguration {
-		return nil
-	}
-	return t.setRoutes()
+	t.options = tunOptions
+	return t.updateRoutes()
 }
 
-func (t *NativeTun) setRoutes() error {
+func (t *NativeTun) retrySkippedRoutes() {
+	t.routeAccess.Lock()
+	defer t.routeAccess.Unlock()
+	if len(t.skippedRoutes) == 0 {
+		return
+	}
+	routes, err := unscopedRoutes()
+	if err == nil {
+		t.unmatchedRoutes = common.Filter(t.unmatchedRoutes, func(destination netip.Prefix) bool {
+			return !routes[destination]
+		})
+		freed := common.Filter(t.skippedRoutes, func(destination netip.Prefix) bool {
+			return !routes[destination] && !slices.Contains(t.unmatchedRoutes, destination)
+		})
+		if len(freed) == 0 {
+			return
+		}
+		err = t.updateRoutes()
+		t.unmatchedRoutes = append(t.unmatchedRoutes, common.Filter(freed, func(destination netip.Prefix) bool {
+			return slices.Contains(t.skippedRoutes, destination)
+		})...)
+	}
+	if err != nil && t.options.Logger != nil {
+		t.options.Logger.Error(E.Cause(err, "retry skipped routes"))
+	}
+}
+
+func unscopedRoutes() (map[netip.Prefix]bool, error) {
+	ribMessage, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return nil, E.Cause(err, "fetch routes")
+	}
+	routeMessages, err := route.ParseRIB(route.RIBTypeRoute, ribMessage)
+	if err != nil {
+		return nil, E.Cause(err, "parse routes")
+	}
+	routes := make(map[netip.Prefix]bool)
+	for _, rawRouteMessage := range routeMessages {
+		routeMessage, isRouteMessage := rawRouteMessage.(*route.RouteMessage)
+		if !isRouteMessage || routeMessage.Flags&unix.RTF_IFSCOPE != 0 || len(routeMessage.Addrs) <= unix.RTAX_NETMASK {
+			continue
+		}
+		var destination netip.Addr
+		switch address := routeMessage.Addrs[unix.RTAX_DST].(type) {
+		case *route.Inet4Addr:
+			destination = netip.AddrFrom4(address.IP)
+		case *route.Inet6Addr:
+			destination = netip.AddrFrom16(address.IP)
+		default:
+			continue
+		}
+		bits := destination.BitLen()
+		switch mask := routeMessage.Addrs[unix.RTAX_NETMASK].(type) {
+		case *route.Inet4Addr:
+			bits, _ = net.IPMask(mask.IP[:]).Size()
+		case *route.Inet6Addr:
+			bits, _ = net.IPMask(mask.IP[:]).Size()
+		}
+		routes[netip.PrefixFrom(destination, bits)] = true
+	}
+	return routes, nil
+}
+
+func (t *NativeTun) updateRoutes() error {
 	if t.options.FileDescriptor != 0 {
 		return nil
 	}
@@ -529,56 +606,74 @@ func (t *NativeTun) setRoutes() error {
 	if err != nil {
 		return err
 	}
-	if len(routeRanges) == 0 {
-		return nil
+	interfaceRanges, err := t.options.BuildInterfaceRouteRanges()
+	if err != nil {
+		return err
 	}
-	var interfaceIndex int
-	if t.options.InterfaceScope {
+	var routes []darwinRoute
+	if len(routeRanges) > 0 || len(interfaceRanges) > 0 {
 		tunInterface, err := net.InterfaceByName(t.options.Name)
 		if err != nil {
 			return E.Cause(err, "find tun interface")
 		}
-		interfaceIndex = tunInterface.Index
+		routeOptions := t.options.autoRouteOptions()
+		gateway4, gateway6 := routeOptions.Inet4GatewayAddr(), routeOptions.Inet6GatewayAddr()
+		routes = common.Map(routeRanges, func(destination netip.Prefix) darwinRoute {
+			gateway := gateway4
+			if destination.Addr().Is6() {
+				gateway = gateway6
+			}
+			return darwinRoute{destination: destination, gateway: gateway, interfaceIndex: tunInterface.Index, scoped: t.options.InterfaceScope}
+		})
+		for _, destination := range interfaceRanges {
+			routes = append(routes, darwinRoute{destination: destination, interfaceIndex: tunInterface.Index})
+		}
+		routes = common.Uniq(routes)
 	}
-	gateway4, gateway6 := t.options.Inet4GatewayAddr(), t.options.Inet6GatewayAddr()
-	for _, destination := range common.Uniq(routeRanges) {
-		installed := darwinRoute{
-			destination:    destination,
-			interfaceIndex: interfaceIndex,
-		}
-		if destination.Addr().Is4() {
-			installed.gateway = gateway4
-		} else {
-			installed.gateway = gateway6
-		}
-		err = installed.exec(unix.RTM_ADD)
+	removed := difference(t.routes, routes)
+	added := difference(routes, t.routes)
+	err = removeDarwinRoutes(removed)
+	if err != nil {
+		return err
+	}
+	t.routes = difference(t.routes, removed)
+	var skipped []netip.Prefix
+	for _, entry := range added {
+		err = entry.exec(unix.RTM_ADD)
 		if errors.Is(err, unix.EEXIST) {
-			err = installed.exec(unix.RTM_DELETE)
-			if err != nil {
-				return E.Cause(err, "remove existing route: ", destination)
+			if !entry.gateway.IsValid() {
+				if t.options.Logger != nil && !slices.Contains(t.skippedRoutes, entry.destination) {
+					t.options.Logger.Warn("skip route ", entry.destination, ": already routed by another interface")
+				}
+				skipped = append(skipped, entry.destination)
+				continue
 			}
-			err = installed.exec(unix.RTM_ADD)
+			err = entry.exec(unix.RTM_DELETE)
 			if err != nil {
-				return E.Cause(err, "re-add route: ", destination)
+				return E.Cause(err, "remove existing route: ", entry.destination)
 			}
-		} else if err != nil {
-			return E.Cause(err, "add route: ", destination)
+			err = entry.exec(unix.RTM_ADD)
 		}
-		t.routes = append(t.routes, installed)
+		if err != nil {
+			return E.Cause(err, "add route: ", entry.destination)
+		}
+		t.routes = append(t.routes, entry)
 	}
-	flushDNSCache()
+	t.skippedRoutes = skipped
+	if len(removed)+len(added) > 0 {
+		flushDNSCache()
+	}
 	return nil
 }
 
-func (t *NativeTun) unsetRoutes() error {
+func removeDarwinRoutes(routes []darwinRoute) error {
 	var err error
-	for _, installed := range t.routes {
-		deleteErr := installed.exec(unix.RTM_DELETE)
+	for _, entry := range routes {
+		deleteErr := entry.exec(unix.RTM_DELETE)
 		if deleteErr != nil && !errors.Is(deleteErr, unix.ESRCH) {
-			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", installed.destination))
+			err = E.Errors(err, E.Cause(deleteErr, "delete route: ", entry.destination))
 		}
 	}
-	t.routes = nil
 	return err
 }
 
@@ -595,28 +690,33 @@ func (r darwinRoute) exec(rtmType int) error {
 	routeMessage := route.RouteMessage{
 		Type:    rtmType,
 		Version: unix.RTM_VERSION,
-		Flags:   unix.RTF_STATIC | unix.RTF_GATEWAY,
+		Flags:   unix.RTF_STATIC,
 		Seq:     1,
+		Addrs:   make([]route.Addr, syscall.RTAX_NETMASK+1),
 	}
 	if rtmType == unix.RTM_ADD {
 		routeMessage.Flags |= unix.RTF_UP
 	}
-	if r.interfaceIndex != 0 {
+	if r.scoped {
 		routeMessage.Flags |= unix.RTF_IFSCOPE
 		routeMessage.Index = r.interfaceIndex
 	}
-	if r.gateway.Is4() {
-		routeMessage.Addrs = []route.Addr{
-			syscall.RTAX_DST:     &route.Inet4Addr{IP: r.destination.Addr().As4()},
-			syscall.RTAX_NETMASK: &route.Inet4Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(r.destination.Bits(), 32)).String()).As4()},
-			syscall.RTAX_GATEWAY: &route.Inet4Addr{IP: r.gateway.As4()},
+	if r.gateway.IsValid() && !r.gateway.IsUnspecified() {
+		routeMessage.Flags |= unix.RTF_GATEWAY
+		if r.gateway.Is4() {
+			routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: r.gateway.As4()}
+		} else {
+			routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.Inet6Addr{IP: r.gateway.As16()}
 		}
 	} else {
-		routeMessage.Addrs = []route.Addr{
-			syscall.RTAX_DST:     &route.Inet6Addr{IP: r.destination.Addr().As16()},
-			syscall.RTAX_NETMASK: &route.Inet6Addr{IP: netip.MustParseAddr(net.IP(net.CIDRMask(r.destination.Bits(), 128)).String()).As16()},
-			syscall.RTAX_GATEWAY: &route.Inet6Addr{IP: r.gateway.As16()},
-		}
+		routeMessage.Addrs[syscall.RTAX_GATEWAY] = &route.LinkAddr{Index: r.interfaceIndex}
+	}
+	if r.destination.Addr().Is4() {
+		routeMessage.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{IP: r.destination.Addr().As4()}
+		routeMessage.Addrs[syscall.RTAX_NETMASK] = &route.Inet4Addr{IP: [4]byte(net.CIDRMask(r.destination.Bits(), 32))}
+	} else {
+		routeMessage.Addrs[syscall.RTAX_DST] = &route.Inet6Addr{IP: r.destination.Addr().As16()}
+		routeMessage.Addrs[syscall.RTAX_NETMASK] = &route.Inet6Addr{IP: [16]byte(net.CIDRMask(r.destination.Bits(), 128))}
 	}
 	request, err := routeMessage.Marshal()
 	if err != nil {

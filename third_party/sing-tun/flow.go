@@ -82,6 +82,10 @@ type RoutedPort interface {
 	RoutedPort()
 }
 
+type PortWithPathMTU interface {
+	PathMTU(destination netip.Addr) uint32
+}
+
 type SelectorRange struct {
 	Start uint16
 	Count uint16
@@ -116,6 +120,8 @@ func portCapability[T any](port any) (T, bool) {
 	var zero T
 	return zero, false
 }
+
+const MaxReturnHeadroom = PacketOffset + OffloadOffset
 
 type Return interface {
 	ReturnHeadroom() int

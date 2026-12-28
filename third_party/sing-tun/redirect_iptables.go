@@ -39,12 +39,14 @@ const (
 	iptablesKindNAT iptablesChainKind = iota
 	iptablesKindRoute
 	iptablesKindFilter
+	iptablesKindLocalDNS
 )
 
 type iptablesFamily struct {
 	path         string
 	isIPv6       bool
 	tproxy       bool
+	tproxyDNS    bool
 	dnsServer    netip.Addr
 	chainCounter int
 }
@@ -222,6 +224,19 @@ func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresse
 		}
 		return it.Addr().Is4()
 	})
+	if chain.kind == iptablesKindLocalDNS {
+		matches := [][]string{{"-s", "fe80::/10"}, {"-d", "fe80::/10"}}
+		for _, prefix := range prefixes {
+			matches = append(matches, []string{"-d", prefix.String()})
+		}
+		for _, match := range matches {
+			err := iptablesRun(chain.family.path, slices.Concat([]string{"-t", chain.table, "-A", chain.name}, match, []string{"-g", chain.next})...)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if chain.dnsHijack {
 		skipPreMatch := len(r.tunOptions.DNSAddress) == 0
 		action := func(protocol string) []string {
@@ -252,8 +267,8 @@ func (r *autoRedirect) iptablesFillLocalChain(chain iptablesLocalChain, addresse
 			if chain.family.isIPv6 {
 				for _, protocol := range []string{"udp", "tcp"} {
 					linkLocalAction := []string{"-j", "RETURN"}
-					if protocol == "tcp" && chain.family.tproxy && (chain.kind == iptablesKindNAT || (chain.kind == iptablesKindFilter && !skipPreMatch)) {
-						linkLocalAction = []string{"-g", chain.next}
+					if protocol == "tcp" && chain.family.tproxy || protocol == "udp" && chain.family.tproxyDNS {
+						linkLocalAction = action(protocol)
 					}
 					err := iptablesRun(chain.family.path, slices.Concat([]string{
 						"-t", chain.table, "-A", chain.name,
@@ -469,7 +484,7 @@ func (r *autoRedirect) setupIPTables() error {
 		families = append(families, &iptablesFamily{path: r.iptablesPath})
 	}
 	if r.enableIPv6 {
-		families = append(families, &iptablesFamily{path: r.ip6tablesPath, isIPv6: true, tproxy: r.tproxyEnabled()})
+		families = append(families, &iptablesFamily{path: r.ip6tablesPath, isIPv6: true, tproxy: r.tproxyEnabled(), tproxyDNS: r.tproxyEnabled() && r.redirectPacketPort != 0})
 	}
 	for _, family := range families {
 		err = r.setupIPTablesForFamily(family)
@@ -576,6 +591,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "MARK", "--set-xmark", outputPacketMark)
 	preroutingMarkChain.add("-m", "connmark", "--mark", outputConnMark, "-j", "RETURN")
 	include := preroutingMarkChain.branch("include")
+	include.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
 	r.iptablesAddExcludeRules(include, iptablesHookPrerouting, iptablesKindRoute, dnsHijack)
 	r.iptablesAddMarkRules(include)
 	preroutingMarkChain.absorb(include)
@@ -688,6 +704,7 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 			outputTProxy.add("-m", "connmark", "--mark", tproxyConnMark, "-m", "conntrack", "--ctdir", "ORIGINAL",
 				"-j", "MARK", "--set-xmark", tproxyPacketMark)
 			outputTProxy.add("-m", "mark", "--mark", tproxyPacketMark, "-j", "RETURN")
+			outputTProxy.add("-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 			r.iptablesAddExcludeRules(outputTProxy, iptablesHookOutput, iptablesKindNAT, dnsHijack)
 			outputTProxy.add("-j", "MARK", "--set-xmark", tproxyPacketMark)
 			outputTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
@@ -698,12 +715,14 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		}
 		preroutingTProxy := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-tproxy")
 		preroutingTProxy.add(slices.Concat([]string{"-m", "mark", "--mark", tproxyPacketMark}, tproxyAction)...)
+		preroutingTProxy.add("-i", "lo", "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", outputPacketMark, "-j", "RETURN")
 		preroutingTProxy.add("-m", "mark", "--mark", resetPacketMark, "-j", "RETURN")
 		preroutingTProxy.add(slices.Concat([]string{
 			"-m", "connmark", "--mark", tproxyConnMark,
 			"-m", "conntrack", "--ctdir", "ORIGINAL",
 		}, tproxyAction)...)
+		preroutingTProxy.add("-m", "conntrack", "!", "--ctstate", "NEW,RELATED", "-j", "RETURN")
 		r.iptablesAddExcludeRules(preroutingTProxy, iptablesHookPrerouting, iptablesKindNAT, dnsHijack)
 		preroutingTProxy.add("-j", "CONNMARK", "--set-xmark", tproxyConnMark)
 		preroutingTProxy.add(tproxyAction...)
@@ -713,12 +732,33 @@ func (r *autoRedirect) setupIPTablesForFamily(family *iptablesFamily) error {
 		inserts = append(inserts, iptablesInsert{iptablesTableMangle, "PREROUTING", []string{"-p", "tcp", "-j", preroutingTProxy.name}})
 	}
 
+	if family.tproxyDNS {
+		preroutingDNS := r.iptablesChain(family, iptablesTableMangle, r.tableName+"-prerouting-dns")
+		preroutingDNS.add("-i", "lo", "-j", "RETURN")
+		preroutingDNS.add("-m", "conntrack", "--ctdir", "REPLY", "-j", "RETURN")
+		preroutingDNS.localGate(iptablesHookPrerouting, iptablesKindLocalDNS, dnsHijack)
+		preroutingDNS.add(
+			"-p", "udp", "-j", "TPROXY",
+			"--on-port", strconv.Itoa(int(r.redirectPacketPort)), "--tproxy-mark", tproxyPacketMark,
+		)
+		if preroutingDNS.err != nil {
+			return preroutingDNS.err
+		}
+		inserts = append(inserts, iptablesInsert{
+			iptablesTableMangle, "PREROUTING",
+			[]string{"-p", "udp", "--dport", "53", "-m", "mark", "--mark", inputPacketMark, "-j", preroutingDNS.name},
+		})
+	}
+
 	input := r.iptablesChain(family, iptablesTableFilter, r.tableName+"-input")
 	inputReject := []string{"-p", "tcp", "--dport", strconv.Itoa(int(r.redirectPort())), "-m", "conntrack", "!", "--ctstate", "DNAT"}
 	if family.tproxy {
 		inputReject = append(inputReject, "-m", "connmark", "!", "--mark", tproxyConnMark)
 	}
 	input.add(append(inputReject, "-j", "REJECT", "--reject-with", "tcp-reset")...)
+	if family.tproxyDNS {
+		input.add("-p", "udp", "--dport", strconv.Itoa(int(r.redirectPacketPort)), "-j", "REJECT")
+	}
 	if input.err != nil {
 		return input.err
 	}
@@ -858,8 +898,8 @@ func (r *autoRedirect) cleanupIPTables() {
 var (
 	iptablesChainSuffixes = []string{
 		"forward", "input", "output", "output-loopback", "output-mark", "output-prematch",
-		"output-protect", "output-tproxy", "postrouting", "prerouting", "prerouting-local",
-		"prerouting-loopback", "prerouting-mark", "prerouting-prematch", "prerouting-tproxy",
+		"output-protect", "output-tproxy", "postrouting", "prerouting", "prerouting-dns",
+		"prerouting-local", "prerouting-loopback", "prerouting-mark", "prerouting-prematch", "prerouting-tproxy",
 		"reset", "unreachable-forward", "unreachable-output",
 	}
 	iptablesBranchPrefixes = []string{"cont", "include", "local", "redirect"}

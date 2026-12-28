@@ -49,6 +49,14 @@ func (p *forwardPacket) isTCPSyn() bool {
 	return p.protocol == uint8(header.TCPProtocolNumber) && p.tcpFlags&header.TCPFlagSyn != 0
 }
 
+func PacketEndpoints(packet []byte) (protocol uint8, source, destination netip.AddrPort) {
+	parsed, valid := parseForwardPacket(packet)
+	if !valid {
+		return 0, netip.AddrPort{}, netip.AddrPort{}
+	}
+	return parsed.protocol, parsed.source, parsed.destination
+}
+
 func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 	switch header.IPVersion(packet) {
 	case header.IPv4Version:
@@ -63,7 +71,7 @@ func parseForwardPacket(packet []byte) (forwardPacket, bool) {
 			source:      netip.AddrPortFrom(ipHdr.SourceAddr(), 0),
 			destination: netip.AddrPortFrom(ipHdr.DestinationAddr(), 0),
 		}
-		if ipHdr.More() || ipHdr.FragmentOffset() != 0 {
+		if ipHdr.IsFragment() {
 			valid := parsed.parseFragment(uint32(ipHdr.ID()), int(ipHdr.FragmentOffset()), ipHdr.More(), ipHdr.Payload())
 			return parsed, valid
 		}

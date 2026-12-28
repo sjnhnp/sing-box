@@ -3,7 +3,6 @@
 package tun
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,15 +23,22 @@ import (
 )
 
 func TestGoKernelHandshake(t *testing.T) {
+	decisions := make(map[uint16]func(*GoConn) error)
+	fixture := newKernelStackFixture(t, kernelStackConfig{
+		mtu:    1500,
+		dialer: net.Dialer{Timeout: 5 * time.Second},
+		handshake: func(conn *GoConn) error {
+			return decisions[conn.key.destination.Port()](conn)
+		},
+	})
 	for _, ipv6 := range []bool{false, true} {
 		for _, action := range []string{"accept", "reject", "close"} {
 			t.Run(fmt.Sprintf("ipv6=%v/action=%s", ipv6, action), func(test *testing.T) {
-				test.Parallel()
 				observed := make(chan *GoConn, 1)
 				var observe sync.Once
 				release := make(chan struct{})
 				unblock := sync.OnceFunc(func() { close(release) })
-				fixture := newKernelStackFixture(test, kernelStackConfig{mtu: 1500, dialer: net.Dialer{Timeout: 5 * time.Second}, handshake: func(conn *GoConn) error {
+				decide := func(conn *GoConn) error {
 					observe.Do(func() { observed <- conn })
 					test.Cleanup(func() { conn.Close() })
 					<-release
@@ -44,12 +50,14 @@ func TestGoKernelHandshake(t *testing.T) {
 					default:
 						return conn.HandshakeSuccess()
 					}
-				}})
+				}
 				test.Cleanup(unblock)
 				port := uint16(20000 + fixture.port.Add(1))
 				fixture.access.Lock()
+				decisions[port] = decide
 				fixture.tcp[port] = make(chan kernelAccept, 8)
 				fixture.access.Unlock()
+				test.Parallel()
 				type dialResult struct {
 					conn net.Conn
 					err  error
@@ -89,6 +97,8 @@ func TestGoKernelHandshake(t *testing.T) {
 						test.Fatal(result.err)
 					}
 					defer result.conn.Close()
+					fixture.diagnostics.registerConn(test, server, result.conn)
+					test.Cleanup(func() { fixture.diagnostics.captureOnFailure(test) })
 					result.conn.SetDeadline(time.Now().Add(3 * time.Second))
 					err := kernelTransfer(server, result.conn, kernelPayload(32769, 157), true)
 					if err != nil {
@@ -161,7 +171,10 @@ func TestGoKernelHalfClose(t *testing.T) {
 			}
 			data := make([]byte, len(marker))
 			_, err = io.ReadFull(client, data)
-			if err != nil || !bytes.Equal(data, marker) {
+			if err == nil {
+				err = kernelCheckPayload(client, data, marker)
+			}
+			if err != nil {
 				test.Fatal("upstream data before reset:", err)
 			}
 			upstream.SetLinger(0)
@@ -178,8 +191,9 @@ func TestGoKernelHalfClose(t *testing.T) {
 func TestGoKernelClose(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	defer runtime.GOMAXPROCS(previous)
+	device := newKernelDevice(t, kernelStackConfig{mtu: 1500})
 	t.Run("reset", func(scenarioTest *testing.T) {
-		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{mtu: 1500})
+		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{device: device})
 		for _, ipv6 := range []bool{false, true} {
 			client, conn := fixture.pair(scenarioTest, ipv6)
 			client.SetLinger(0)
@@ -191,7 +205,7 @@ func TestGoKernelClose(t *testing.T) {
 		}
 	})
 	t.Run("drain_after_fin", func(scenarioTest *testing.T) {
-		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{mtu: 1500})
+		fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{device: device})
 		for _, ipv6 := range []bool{false, true} {
 			client, conn := fixture.pair(scenarioTest, ipv6)
 			payload := kernelPayload(32769, 41)
@@ -206,15 +220,21 @@ func TestGoKernelClose(t *testing.T) {
 				scenarioTest.Fatal(err)
 			}
 			data, err := io.ReadAll(conn)
-			if err != nil || !bytes.Equal(data, payload) {
+			if err == nil {
+				err = kernelCheckPayload(conn, data, payload)
+			}
+			if err != nil {
 				scenarioTest.Fatalf("drain ipv6=%v bytes=%d: %v", ipv6, len(data), err)
 			}
 		}
 	})
+	if runtime.GOOS == "linux" {
+		device = newKernelDevice(t, kernelStackConfig{mtu: 1500, multiQueue: true})
+	}
 	for _, splice := range []bool{false, true} {
 		t.Run(fmt.Sprintf("busy_shutdown/splice=%v", splice), func(scenarioTest *testing.T) {
 			fixture := newKernelStackFixture(scenarioTest, kernelStackConfig{
-				mtu: 1500, multiQueue: runtime.GOOS == "linux",
+				device:               device,
 				upstreamSocketBuffer: 4096,
 				dialer: net.Dialer{Control: func(_, _ string, rawConn syscall.RawConn) error {
 					var optionErr error
@@ -379,8 +399,8 @@ func TestGoKernelDeadline(t *testing.T) {
 							result := kernelIOResult{err: err}
 							if buffer != nil {
 								result.n = buffer.Len()
-								if !bytes.Equal(buffer.Bytes(), payload) {
-									result.err = E.New("read waiter payload mismatch")
+								if payloadErr := kernelCheckPayload(server, buffer.Bytes(), payload); payloadErr != nil {
+									result.err = payloadErr
 								}
 								buffer.ExtendHeader(91)
 								buffer.Extend(73)
@@ -390,8 +410,8 @@ func TestGoKernelDeadline(t *testing.T) {
 						}
 						data := make([]byte, len(payload))
 						n, err := io.ReadFull(server, data)
-						if err == nil && !bytes.Equal(data, payload) {
-							err = E.New("read payload mismatch")
+						if err == nil {
+							err = kernelCheckPayload(server, data, payload)
 						}
 						return kernelIOResult{n: n, err: err}
 					}
@@ -464,7 +484,10 @@ func TestGoKernelDeadline(t *testing.T) {
 						client.SetReadBuffer(4 << 20)
 						data := make([]byte, len(payload))
 						n, err := io.ReadFull(client, data)
-						if err != nil || !bytes.Equal(data, payload) {
+						if err == nil {
+							err = kernelCheckPayload(client, data, payload)
+						}
+						if err != nil {
 							select {
 							case result := <-completed:
 								test.Logf("writer after deadline change: accepted=%d: %v", result.n, result.err)

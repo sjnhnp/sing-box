@@ -5,6 +5,7 @@ import (
 	"hash/maphash"
 	"math"
 	"net"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -150,17 +151,13 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 		conn.localWindowShift = goLocalWindowShift
 		conn.peerWindowShift = uint8(synOptions.WS)
 	}
-	localMSS := e.localMSS(parsed.ipVersion)
-	conn.peerMSS = synOptions.MSS
-	effectiveMSS := min(synOptions.MSS, localMSS)
 	if synOptions.TS {
 		conn.timestampsEnabled = true
 		conn.tsRecent.Store(synOptions.TSVal)
-		effectiveMSS -= goTimestampOptionLength
 	}
-	conn.effectiveMSS.Store(uint32(effectiveMSS))
-	e.initializeSession(conn, now, tcpHdr.WindowSize())
-	conn.buildHandshake(localMSS, synOptions.WS >= 0, synOptions.SACKPermitted, header.TCPFlagSyn|header.TCPFlagAck, clientISN+1)
+	conn.initializeMSS()
+	e.initializeSession(conn, now, tcpHdr.WindowSize(), synOptions.MSS)
+	conn.buildHandshake(synOptions.WS >= 0, synOptions.SACKPermitted, header.TCPFlagSyn|header.TCPFlagAck, clientISN+1)
 	conn.keyed = true
 	e.stack.directory.insert(key, conn)
 	if listener != nil {
@@ -172,7 +169,23 @@ func (e *goEngine) handleTCPSyn(parsed *forwardPacket) {
 	go e.stack.handler.NewConnectionEx(e.stack.ctx, conn, source, destination, nil)
 }
 
-func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow uint16) {
+func (c *GoConn) initializeMSS() {
+	mss := c.engine.platformIO.pathMTU(c.peer.Addr) - goNetworkHeaderLength(c.ipVersion) - header.TCPMinimumSize
+	if runtime.GOOS == "darwin" && c.ipVersion == 6 {
+		// XNU in6_pseudo adds htonl(protocol + length) to the sum of 16 address
+		// words in a uint32 before folding. 0xf1ff is the first value that can
+		// overflow that addition and make the kernel reject a valid checksum.
+		mss = min(mss, 0xf1fe-int(header.TCPProtocolNumber)-header.TCPMinimumSize)
+	}
+	c.localMSS = uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
+}
+
+func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow, peerMSS uint16) {
+	effectiveMSS := min(peerMSS, conn.localMSS)
+	if conn.timestampsEnabled {
+		effectiveMSS -= goTimestampOptionLength
+	}
+	conn.effectiveMSS.Store(uint32(effectiveMSS))
 	conn.receiveCapacity = min(e.stack.profile.receiveBase, conn.receiveWindowBound())
 	conn.receiveNext = 1
 	conn.lastAckSent = 1
@@ -199,11 +212,6 @@ func (e *goEngine) initializeSession(conn *GoConn, now int64, peerWindow uint16)
 	conn.sendPermit.Store(1 + min(uint64(conn.congestionWindow)*uint64(conn.effectiveMSS.Load()), conn.peerWindow))
 	conn.sendPacketPermit.Store(conn.congestionWindow)
 	conn.refreshWindowUpdateAt()
-}
-
-func (e *goEngine) localMSS(ipVersion uint8) uint16 {
-	mss := e.platformIO.mtu() - goNetworkHeaderLength(ipVersion) - header.TCPMinimumSize
-	return uint16(min(max(mss, header.TCPMinimumSendMSS), header.TCPMaximumMSS))
 }
 
 func (e *goEngine) evictFlow() bool {
@@ -559,7 +567,7 @@ func (c *GoConn) wakeTransmitter() {
 	if c.nextTransmitLength(c.effectiveMSS.Load()) == 0 {
 		return
 	}
-	if goEngineTransmits {
+	if c.engine.engineTransmits {
 		if c.engine.inlineTransmitBudget <= 0 {
 			c.engine.postMessage(&c.transmitMessage)
 		} else {
@@ -746,6 +754,7 @@ func (e *goEngine) acceptFin(conn *GoConn) {
 	switch conn.state {
 	case goTCPEstablished:
 		conn.state = goTCPCloseWait
+		e.handleKeepaliveUpdate(conn)
 	case goTCPFinWait1:
 		if conn.finAcked {
 			conn.state = goTCPFinWait2
@@ -1166,7 +1175,7 @@ func (e *goEngine) releaseBlockedWriters(waiters *goBlockedWriters) {
 }
 
 func (e *goEngine) releaseBlockedWriter(conn *GoConn) {
-	if conn.splice != nil || goEngineTransmits {
+	if conn.splice != nil || e.engineTransmits {
 		e.retryBlockedOnEngine(conn)
 	} else {
 		conn.transmitSignal.notify()
@@ -1505,7 +1514,7 @@ func (e *goEngine) armKeepalive(conn *GoConn) {
 	conn.access.Lock()
 	userClosed := conn.userClosed
 	enabled := conn.keepaliveEnabled
-	idleThreshold := conn.keepaliveIdle
+	idleThreshold := conn.keepaliveIdleTime()
 	conn.access.Unlock()
 	switch {
 	case conn.state == goTCPFinWait2 && userClosed:
@@ -1522,7 +1531,7 @@ func (e *goEngine) expireKeepalive(conn *GoConn, now int64) {
 	conn.access.Lock()
 	userClosed := conn.userClosed
 	enabled := conn.keepaliveEnabled
-	idleThreshold := conn.keepaliveIdle
+	idleThreshold := conn.keepaliveIdleTime()
 	interval := conn.keepaliveInterval
 	count := conn.keepaliveCount
 	conn.access.Unlock()

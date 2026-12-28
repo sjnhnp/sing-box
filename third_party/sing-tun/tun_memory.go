@@ -1,7 +1,6 @@
 package tun
 
 import (
-	"crypto/rand"
 	"net"
 	"net/netip"
 	"os"
@@ -17,12 +16,6 @@ const (
 	memoryTunMaxPacketSize    = 65535
 )
 
-const (
-	memoryTunOffloadChecksum uint32 = 1 << iota
-	memoryTunOffloadTCPSegmentation
-	memoryTunOffloadUDPSegmentation
-)
-
 type MemoryTunOptions struct {
 	MTU                    int
 	Headroom               int
@@ -30,6 +23,8 @@ type MemoryTunOptions struct {
 	BatchSize              int
 	Outbound               func(packets []*buf.Buffer)
 	Route                  func(packet []byte) *OutboundQueue
+	RouteByDestination     func(destination netip.Addr) *OutboundQueue
+	IsLocalAddress         func(address netip.Addr) bool
 	Ethernet               bool
 	VirtioNetHeader        bool
 	ChecksumOffload        bool
@@ -41,27 +36,16 @@ type MemoryTunOptions struct {
 }
 
 type MemoryTun struct {
-	mtu              atomic.Int32
-	headroom         int
-	rearSpace        int
+	goLink
 	batchSize        int
 	route            func(packet []byte) *OutboundQueue
-	ethernet         bool
-	virtioHeader     bool
-	linkHeaderLength int
-	offload          atomic.Uint32
-	gatewayMAC       [header.EthernetAddressSize]byte
-	peerMAC          atomic.Uint64
-	peerMACFixed     bool
-	inet6Prefix      []netip.Prefix
+	routeDestination func(destination netip.Addr) *OutboundQueue
 	platformIO       atomic.Pointer[goMemoryIO]
 	attached         atomic.Bool
 	closed           atomic.Bool
 	inboundAccess    sync.Mutex
 	inbound          goPacketRing
 	inboundWritable  *sync.Cond
-	inboundHeadroom  atomic.Int32
-	inboundRearSpace atomic.Int32
 	outbound         *OutboundQueue
 	writableAccess   sync.Mutex
 	writable         []*OutboundQueue
@@ -74,31 +58,15 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 		batchSize = memoryTunDefaultBatchSize
 	}
 	memoryTun := &MemoryTun{
-		headroom:     options.Headroom,
-		rearSpace:    options.RearSpace,
-		batchSize:    batchSize,
-		route:        options.Route,
-		ethernet:     options.Ethernet,
-		virtioHeader: options.VirtioNetHeader,
-		inet6Prefix:  options.Inet6Prefix,
-		inbound:      newGoPacketRing(4 * batchSize),
+		batchSize:        batchSize,
+		route:            options.Route,
+		routeDestination: options.RouteByDestination,
+		inbound:          newGoPacketRing(4 * batchSize),
 	}
-	if options.VirtioNetHeader {
-		memoryTun.linkHeaderLength += goVirtioHeaderLength
-	}
-	if options.Ethernet {
-		memoryTun.linkHeaderLength += header.EthernetMinimumSize
-		if len(options.GatewayMAC) == header.EthernetAddressSize {
-			memoryTun.gatewayMAC = [header.EthernetAddressSize]byte(options.GatewayMAC)
-		} else {
-			rand.Read(memoryTun.gatewayMAC[:])
-			memoryTun.gatewayMAC[0] = memoryTun.gatewayMAC[0]&^1 | 2
-		}
-		if len(options.PeerMAC) == header.EthernetAddressSize {
-			memoryTun.peerMACFixed = true
-			memoryTun.peerMAC.Store(goPackMAC(options.PeerMAC))
-		}
-	}
+	memoryTun.headroom = options.Headroom
+	memoryTun.rearSpace = options.RearSpace
+	memoryTun.isLocalAddress = options.IsLocalAddress
+	memoryTun.initLink(options.MTU, options.Ethernet, options.VirtioNetHeader, options.GatewayMAC, options.PeerMAC, options.Inet6Prefix)
 	outboundHandler := options.Outbound
 	if outboundHandler == nil {
 		outboundHandler = buf.ReleaseMulti
@@ -106,7 +74,6 @@ func NewMemoryTun(options MemoryTunOptions) *MemoryTun {
 	memoryTun.SetOffload(options.ChecksumOffload, options.TCPSegmentationOffload, options.UDPSegmentationOffload)
 	memoryTun.inboundWritable = sync.NewCond(&memoryTun.inboundAccess)
 	memoryTun.outbound = memoryTun.NewOutboundQueue(outboundHandler)
-	memoryTun.mtu.Store(int32(options.MTU))
 	return memoryTun
 }
 
@@ -118,30 +85,12 @@ func (t *MemoryTun) Start() error {
 	return nil
 }
 
-func (t *MemoryTun) UpdateRouteOptions(tunOptions Options) error {
+func (t *MemoryTun) UpdateOptions(tunOptions Options) error {
 	return nil
 }
 
-func (t *MemoryTun) MTU() int {
-	return int(t.mtu.Load())
-}
-
-func (t *MemoryTun) UpdateMTU(mtu int) {
-	t.mtu.Store(int32(mtu))
-}
-
-func (t *MemoryTun) SetOffload(checksum bool, tcpSegmentation bool, udpSegmentation bool) {
-	var offload uint32
-	if t.virtioHeader && checksum {
-		offload = memoryTunOffloadChecksum
-		if tcpSegmentation {
-			offload |= memoryTunOffloadTCPSegmentation
-		}
-		if udpSegmentation {
-			offload |= memoryTunOffloadUDPSegmentation
-		}
-	}
-	t.offload.Store(offload)
+func (t *MemoryTun) PathMTU(destination netip.Addr) uint32 {
+	return uint32(t.outboundQueue(nil, destination).mtu())
 }
 
 func (t *MemoryTun) Read(p []byte) (int, error) {
@@ -149,24 +98,24 @@ func (t *MemoryTun) Read(p []byte) (int, error) {
 }
 
 func (t *MemoryTun) Write(p []byte) (int, error) {
-	packets := [1][]byte{p}
-	_, err := t.WritePackets(packets[:])
-	if err != nil {
-		return 0, err
-	}
-	return len(p), nil
+	return 0, os.ErrInvalid
 }
 
-func (t *MemoryTun) WritePackets(packets [][]byte) (int, error) {
-	return t.writePackets(packets, false)
+func (t *MemoryTun) WriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, false)
 }
 
-func (t *MemoryTun) WaitWritePackets(packets [][]byte) error {
-	_, err := t.writePackets(packets, true)
+func (t *MemoryTun) WaitWriteBuffers(buffers []*buf.Buffer) error {
+	return t.writeBuffers(buffers, true)
+}
+
+func (t *MemoryTun) writeBuffers(buffers []*buf.Buffer, wait bool) error {
+	consumed, err := t.enqueueInbound(buffers, wait)
+	buf.ReleaseMulti(buffers[consumed:])
 	return err
 }
 
-func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
+func (t *MemoryTun) enqueueInbound(buffers []*buf.Buffer, wait bool) (int, error) {
 	t.inboundAccess.Lock()
 	if t.closed.Load() {
 		t.inboundAccess.Unlock()
@@ -176,12 +125,13 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 		t.inboundAccess.Unlock()
 		return 0, nil
 	}
-	headroom := int(t.inboundHeadroom.Load())
-	rearSpace := int(t.inboundRearSpace.Load())
-	accepted := 0
+	consumed := 0
 	notify := false
-	for _, packet := range packets {
-		if len(packet) == 0 || len(packet) > t.linkHeaderLength+memoryTunMaxPacketSize {
+	for _, buffer := range buffers {
+		size := buffer.Len()
+		if size == 0 || size > t.linkHeaderLength+memoryTunMaxPacketSize {
+			buffer.Release()
+			consumed++
 			continue
 		}
 		for wait && t.inbound.full() {
@@ -195,32 +145,27 @@ func (t *MemoryTun) writePackets(packets [][]byte, wait bool) (int, error) {
 			}
 			if t.closed.Load() {
 				t.inboundAccess.Unlock()
-				return accepted, os.ErrClosed
+				return consumed, os.ErrClosed
 			}
 			if !t.attached.Load() {
 				t.inboundAccess.Unlock()
-				return accepted, nil
+				return consumed, nil
 			}
-			headroom = int(t.inboundHeadroom.Load())
-			rearSpace = int(t.inboundRearSpace.Load())
 		}
 		if t.inbound.full() {
-			continue
+			break
 		}
 		if t.inbound.empty() {
 			notify = true
 		}
-		buffer := buf.NewSize(headroom + len(packet) + rearSpace)
-		buffer.Resize(headroom, 0)
-		buffer.Write(packet)
 		t.inbound.push(buffer, nil, 0)
-		accepted++
+		consumed++
 	}
 	t.inboundAccess.Unlock()
 	if notify {
 		t.wakeEngine()
 	}
-	return accepted, nil
+	return consumed, nil
 }
 
 func (t *MemoryTun) Close() error {
@@ -268,4 +213,24 @@ func (t *MemoryTun) takeWritable(spare []*OutboundQueue) []*OutboundQueue {
 	}
 	t.writableAccess.Unlock()
 	return queues
+}
+
+func (t *MemoryTun) outboundQueue(packet []byte, destination netip.Addr) *OutboundQueue {
+	var queue *OutboundQueue
+	if t.route != nil && packet != nil {
+		queue = t.route(packet)
+	} else if t.routeDestination != nil {
+		if !destination.IsValid() {
+			if header.IPVersion(packet) == header.IPv4Version {
+				destination = header.IPv4(packet).DestinationAddr()
+			} else {
+				destination = header.IPv6(packet).DestinationAddr()
+			}
+		}
+		queue = t.routeDestination(destination)
+	}
+	if queue == nil {
+		return t.outbound
+	}
+	return queue
 }

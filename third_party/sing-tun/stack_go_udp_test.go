@@ -3,15 +3,14 @@ package tun
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -77,7 +76,7 @@ func TestGoUDPSessionImmediateClose(t *testing.T) {
 	t.Cleanup(func() { stack.Close() })
 	packet := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+1)
 	goEncodeUDPPacket(packet, 4, netip.MustParseAddrPort("198.18.0.2:12345"), netip.MustParseAddrPort("203.0.113.1:443"), []byte{1}, 1)
-	_, err = device.Write(packet)
+	err = device.WriteBuffers([]*buf.Buffer{buf.As(packet)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,38 +125,47 @@ func TestGoUDPReceiveBudget(t *testing.T) {
 			packet := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+payloadSize)
 			goEncodeUDPPacket(packet, 4, remote, local, make([]byte, payloadSize), 1)
 			const sent = 200
-			packets := make([][]byte, sent+1)
+			buffers := make([]*buf.Buffer, sent+1)
 			for index := range sent {
-				packets[index] = packet
+				buffers[index] = buf.As(bytes.Clone(packet))
 			}
 			barrierPacket := make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+1)
 			goEncodeUDPPacket(barrierPacket, 4, remote, netip.AddrPortFrom(local.Addr(), local.Port()+1), []byte{1}, 1)
-			packets[sent] = barrierPacket
-			accepted, err := device.WritePackets(packets)
-			if err != nil || accepted != len(packets) {
-				t.Fatalf("inject receive burst: accepted %d/%d: %v", accepted, len(packets), err)
+			buffers[sent] = buf.As(barrierPacket)
+			err = device.WriteBuffers(buffers)
+			if err != nil {
+				t.Fatal("inject receive burst:", err)
 			}
 			barrier.SetReadDeadline(time.Now().Add(time.Second))
 			_, err = barrier.Read(make([]byte, 1))
 			if err != nil {
 				t.Fatal("receive burst did not finish:", err)
 			}
-			socket.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+			socket.SetReadDeadline(time.Now().Add(time.Second))
+			marker := netip.AddrPortFrom(remote.Addr(), remote.Port()+1)
 			received := 0
 			for {
 				buffer, source, readErr := socket.WaitReadPacket()
-				if errors.Is(readErr, os.ErrDeadlineExceeded) {
-					break
-				}
 				if readErr != nil {
 					t.Fatal(readErr)
 				}
-				valid := buffer.Len() == payloadSize && source.AddrPort() == remote
+				length := buffer.Len()
 				buffer.Release()
-				if !valid {
+				if source.AddrPort() == marker {
+					break
+				}
+				if length != payloadSize || source.AddrPort() != remote {
 					t.Fatal("receive burst payload or source changed")
 				}
 				received++
+				if received == 1 {
+					markerPacket := make([]byte, len(packet))
+					goEncodeUDPPacket(markerPacket, 4, marker, local, make([]byte, payloadSize), 2)
+					err = device.WriteBuffers([]*buf.Buffer{buf.As(markerPacket)})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			if received == 0 || received >= sent {
 				t.Fatalf("receive buffer retained %d/%d datagrams despite its small budget", received, sent)
@@ -166,7 +174,7 @@ func TestGoUDPReceiveBudget(t *testing.T) {
 			payload := []byte("capacity restored after reading")
 			packet = make([]byte, header.IPv4MinimumSize+header.UDPMinimumSize+len(payload))
 			goEncodeUDPPacket(packet, 4, remote, local, payload, 2)
-			_, err = device.Write(packet)
+			err = device.WriteBuffers([]*buf.Buffer{buf.As(packet)})
 			if err != nil {
 				t.Fatal(err)
 			}
